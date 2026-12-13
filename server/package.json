@@ -10,15 +10,16 @@
     "start": "node dist/index.js",
     "test:db": "tsx src/db/test.ts",
     "test:backup": "tsx src/db/backup.test.ts",
+    "test:audit": "tsx src/db/audit-regression.test.ts",
     "test:e2e": "tsx src/test-e2e.ts",
     "test:ai-token": "tsx src/test-ai-token.ts",
     "clean": "tsx src/db/clean.ts",
     "test": "tsx src/test-e2e.ts"
   },
   "dependencies": {
-    "@hono/node-server": "^1.13.8",
+    "@hono/node-server": "^2.1.11",
     "duckdb": "^1.4.4",
-    "hono": "^4.7.2",
+    "hono": "^5.0.2",
     "jose": "^5.9.6"
   },
   "devDependencies": {

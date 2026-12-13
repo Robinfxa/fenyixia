@@ -4,12 +4,14 @@
  */
 
 export const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
-export const CODEX_USER_AGENT = 'codex-cli/0.151.0';
+export const CODEX_USER_AGENT = 'codex-cli/0.158.0';
 export const CODEX_DEVICE_USERCODE_URL = 'https://auth.openai.com/api/accounts/deviceauth/usercode';
 export const CODEX_DEVICE_TOKEN_URL = 'https://auth.openai.com/api/accounts/deviceauth/token';
 export const CODEX_OAUTH_TOKEN_URL = 'https://auth.openai.com/oauth/token';
 export const CODEX_DEVICE_CALLBACK_URI = 'https://auth.openai.com/deviceauth/callback';
 export const CODEX_VERIFICATION_URL = 'https://auth.openai.com/codex/device';
+
+const OAUTH_TIMEOUT_MS = 30_000;
 
 export interface CodexDeviceCodeResult {
   device_auth_id: string;
@@ -29,10 +31,11 @@ export async function requestCodexDeviceCode(): Promise<CodexDeviceCodeResult> {
     body: JSON.stringify({
       client_id: CODEX_CLIENT_ID,
     }),
+    signal: AbortSignal.timeout(OAUTH_TIMEOUT_MS),
   });
 
   if (!res.ok) {
-    const errorText = await res.text();
+    const errorText = (await res.text()).slice(0, 300);
     throw new Error(`请求 Codex 设备代码失败 (${res.status}): ${errorText}`);
   }
 
@@ -73,6 +76,7 @@ export async function pollCodexDeviceToken(
       device_auth_id,
       user_code,
     }),
+    signal: AbortSignal.timeout(OAUTH_TIMEOUT_MS),
   });
 
   const bodyText = await res.text();
@@ -99,7 +103,6 @@ export async function pollCodexDeviceToken(
     return { status: 'pending' };
   }
 
-  // Exchange authorization_code for OAuth token material
   const params = new URLSearchParams({
     grant_type: 'authorization_code',
     client_id: CODEX_CLIENT_ID,
@@ -115,10 +118,11 @@ export async function pollCodexDeviceToken(
       'User-Agent': CODEX_USER_AGENT,
     },
     body: params.toString(),
+    signal: AbortSignal.timeout(OAUTH_TIMEOUT_MS),
   });
 
   if (!tokenRes.ok) {
-    const errBody = await tokenRes.text();
+    const errBody = (await tokenRes.text()).slice(0, 300);
     return { status: 'error', message: `Token 兑换失败 (${tokenRes.status}): ${errBody}` };
   }
 
@@ -144,32 +148,45 @@ export async function pollCodexDeviceToken(
   };
 }
 
+let inFlightRefresh: Promise<{ access_token: string; refresh_token?: string; id_token?: string } | null> | null = null;
+
 export async function refreshCodexAccessToken(
   refreshToken: string
 ): Promise<{ access_token: string; refresh_token?: string; id_token?: string } | null> {
-  const params = new URLSearchParams({
-    grant_type: 'refresh_token',
-    client_id: CODEX_CLIENT_ID,
-    refresh_token: refreshToken,
-  });
-
-  const res = await fetch(CODEX_OAUTH_TOKEN_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'User-Agent': CODEX_USER_AGENT,
-    },
-    body: params.toString(),
-  });
-
-  if (!res.ok) {
-    return null;
+  if (inFlightRefresh) {
+    return inFlightRefresh;
   }
 
-  const data = await res.json();
-  return {
-    access_token: data.access_token,
-    refresh_token: data.refresh_token,
-    id_token: data.id_token,
-  };
+  inFlightRefresh = (async () => {
+    const params = new URLSearchParams({
+      grant_type: 'refresh_token',
+      client_id: CODEX_CLIENT_ID,
+      refresh_token: refreshToken,
+    });
+
+    const res = await fetch(CODEX_OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': CODEX_USER_AGENT,
+      },
+      body: params.toString(),
+      signal: AbortSignal.timeout(OAUTH_TIMEOUT_MS),
+    });
+
+    if (!res.ok) {
+      return null;
+    }
+
+    const data = await res.json();
+    return {
+      access_token: data.access_token,
+      refresh_token: data.refresh_token,
+      id_token: data.id_token,
+    };
+  })().finally(() => {
+    inFlightRefresh = null;
+  });
+
+  return inFlightRefresh;
 }

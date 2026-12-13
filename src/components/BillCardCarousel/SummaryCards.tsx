@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { Bill } from '../../lib/types'
-import { fmtMoney } from '../../lib/utils'
+import { fmtMoney, getMemberBillShare, isMemberPaidOnBill, roundCents } from '../../lib/utils'
 
 interface SummaryCardsProps {
   bills: Bill[]
@@ -28,36 +28,23 @@ export default function SummaryCards({
     const isPayer = b.payer_id === currentUserId
 
     if (isPayer) {
-      // Calculate per-member shares for bills I paid
-      const proofUsers = b._proofUserIds || new Set<string>()
-      const manualUsers = b._manualPaidUserIds || new Set<string>()
-      const memberShares: Record<string, number> = {}
-
-      ;(b.items || []).forEach(item => {
-        const n = (item.members || []).length || 1
-        const share = (item.price * (item.qty || 1)) / n
-        ;(item.members || []).forEach(m => {
-          if (m.id !== b.payer_id) {
-            memberShares[m.id] = (memberShares[m.id] || 0) + share
-          }
-        })
-      })
-
-      Object.entries(memberShares).forEach(([uid, amount]) => {
-        if (b.settled || proofUsers.has(uid) || manualUsers.has(uid)) {
-          collected += amount
+      ;(b.members || []).forEach(m => {
+        if (m.id === b.payer_id) return
+        const share = getMemberBillShare(b, m.id)
+        if (share <= 0) return
+        if (isMemberPaidOnBill(b, m.id, currentUserId)) {
+          collected = roundCents(collected + share)
         } else {
-          collectPending += amount
+          collectPending = roundCents(collectPending + share)
         }
       })
     } else {
-      // I owe someone
-      const myShare = b.my_share || b.per_amount
-      const iManuallyPaid = (b._manualPaidUserIds || new Set<string>()).has(currentUserId)
-      if (b.settled || b._hasMeProof || iManuallyPaid) {
-        paid += myShare
+      const myShare = b.my_share ?? getMemberBillShare(b, currentUserId)
+      if (myShare <= 0) return
+      if (isMemberPaidOnBill(b, currentUserId, currentUserId)) {
+        paid = roundCents(paid + myShare)
       } else {
-        owePending += myShare
+        owePending = roundCents(owePending + myShare)
       }
     }
   })
@@ -95,7 +82,7 @@ export default function SummaryCards({
                   marginTop: 2,
                 }}
               >
-                +¥{fmtMoney(collectPending)}
+                +{fmtMoney(collectPending)}
               </div>
             </div>
           </div>
@@ -119,7 +106,7 @@ export default function SummaryCards({
                   marginTop: 2,
                 }}
               >
-                -¥{fmtMoney(owePending)}
+                -{fmtMoney(owePending)}
               </div>
             </div>
           </div>

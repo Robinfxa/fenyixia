@@ -144,9 +144,9 @@ export default function StatsOverviewCards({ stats, onOpenRecap }: StatsOverview
           marginTop: 6,
           display: 'flex',
           alignItems: 'baseline',
-          gap: 2,
+          gap: 4,
         }}>
-          <span style={{ fontSize: 22, color: 'var(--label2)', fontWeight: 600 }}>¥</span>
+          <span style={{ fontSize: 20, color: 'var(--label2)', fontWeight: 700 }}>CA$</span>
           <span>{myConsumption.toFixed(2)}</span>
         </div>
 
@@ -158,7 +158,7 @@ export default function StatsOverviewCards({ stats, onOpenRecap }: StatsOverview
           alignItems: 'center',
           gap: 12,
         }}>
-          <span>平均每单: ¥{(totalBillsCount > 0 ? myConsumption / totalBillsCount : 0).toFixed(1)}</span>
+          <span>平均每单: {fmtMoney(totalBillsCount > 0 ? myConsumption / totalBillsCount : 0)}</span>
           <span>·</span>
           <span>聚会次数: {totalBillsCount} 次</span>
         </div>
@@ -197,7 +197,7 @@ export default function StatsOverviewCards({ stats, onOpenRecap }: StatsOverview
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--label3)', marginBottom: 4 }}>
               <span>回款率: {settlementRate.toFixed(0)}%</span>
               <span style={{ color: pendingToMe > 0 ? 'var(--orange)' : 'var(--green)' }}>
-                {pendingToMe > 0 ? `待收 ¥${pendingToMe.toFixed(0)}` : '已结清'}
+                {pendingToMe > 0 ? `待收 ${fmtMoney(pendingToMe)}` : '已结清'}
               </span>
             </div>
             <div style={{

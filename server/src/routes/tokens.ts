@@ -1,11 +1,13 @@
 import { Hono } from 'hono';
 import crypto from 'node:crypto';
 import { db } from '../db/index.js';
-import { authMiddleware } from '../middleware/auth.js';
+import { authMiddleware, requireSessionAuth } from '../middleware/auth.js';
+import { getSafeDetectedApiUrl } from './admin.js';
 import { AppEnv } from '../types.js';
 
 export const tokensRoute = new Hono<AppEnv>();
 tokensRoute.use('*', authMiddleware);
+tokensRoute.use('*', requireSessionAuth);
 
 // GET /api/tokens
 tokensRoute.get('/', async (c) => {
@@ -17,9 +19,7 @@ tokensRoute.get('/', async (c) => {
   const publicApiSetting = await db.queryOne<{ value: string }>(
     "SELECT value FROM system_settings WHERE key = 'public_api_base_url'"
   );
-  const proto = c.req.header('x-forwarded-proto') || 'http';
-  const host = c.req.header('x-forwarded-host') || c.req.header('host') || 'localhost:3001';
-  const detectedUrl = `${proto}://${host}/api`;
+  const detectedUrl = getSafeDetectedApiUrl(c);
 
   return c.json({
     token: token || null,
@@ -31,8 +31,8 @@ tokensRoute.get('/', async (c) => {
 // POST /api/tokens
 tokensRoute.post('/', async (c) => {
   const user = c.get('user');
-  const body = await c.req.json();
-  const name = body.name || 'AI Token';
+  const body: any = await c.req.json().catch(() => ({}));
+  const name = String(body.name || 'AI Token').trim().slice(0, 50) || 'AI Token';
 
   await db.transaction(async (tx) => {
     await tx.run('DELETE FROM api_tokens WHERE user_id = ?', user.id);
@@ -40,7 +40,10 @@ tokensRoute.post('/', async (c) => {
     const tokenVal = `fyx_${crypto.randomBytes(24).toString('hex')}`;
     await tx.run(
       'INSERT INTO api_tokens (id, user_id, token, name) VALUES (?, ?, ?, ?)',
-      tokenId, user.id, tokenVal, name
+      tokenId,
+      user.id,
+      tokenVal,
+      name
     );
   });
 
@@ -51,9 +54,7 @@ tokensRoute.post('/', async (c) => {
   const publicApiSetting = await db.queryOne<{ value: string }>(
     "SELECT value FROM system_settings WHERE key = 'public_api_base_url'"
   );
-  const proto = c.req.header('x-forwarded-proto') || 'http';
-  const host = c.req.header('x-forwarded-host') || c.req.header('host') || 'localhost:3001';
-  const detectedUrl = `${proto}://${host}/api`;
+  const detectedUrl = getSafeDetectedApiUrl(c);
 
   return c.json({
     token: created,
@@ -68,4 +69,3 @@ tokensRoute.delete('/', async (c) => {
   await db.run('DELETE FROM api_tokens WHERE user_id = ?', user.id);
   return c.json({ success: true });
 });
-

@@ -1,5 +1,5 @@
 import type { Bill } from '../../lib/types'
-import { fmtMoney, fmtISODate } from '../../lib/utils'
+import { fmtMoney, fmtISODate, getMemberBillShare, isMemberPaidOnBill, roundCents } from '../../lib/utils'
 
 interface BillCardProps {
   bill: Bill
@@ -11,14 +11,13 @@ interface BillCardProps {
 export default function BillCard({ bill, currentUserId, style, onClick }: BillCardProps) {
   const isPayer = bill.payer_id === currentUserId
 
-  // Calculate collect total (what others owe the payer)
-  const collectTotal = (bill.items || []).reduce((sum, item) => {
-    const n = (item.members || []).length || 1
-    const otherShare = (item.members || []).filter(m => m.id !== bill.payer_id).length
-    return sum + (item.price * (item.qty || 1) / n) * otherShare
+  // Calculate collect total (what others owe the payer, rounded per member)
+  const collectTotal = (bill.members || []).reduce((sum, m) => {
+    if (m.id === bill.payer_id) return sum
+    return roundCents(sum + getMemberBillShare(bill, m.id))
   }, 0)
 
-  const myShare = bill.my_share || bill.per_amount
+  const myShare = bill.my_share ?? getMemberBillShare(bill, currentUserId)
 
   let roleTagClass: string
   let roleTagText: string
@@ -40,23 +39,16 @@ export default function BillCard({ bill, currentUserId, style, onClick }: BillCa
   } else if (isPayer) {
     roleTagClass = 'collect'
     roleTagText = '💰 待收款'
-    const proofIds = bill._proofUserIds || new Set<string>()
-    const manualIds = bill._manualPaidUserIds || new Set<string>()
-    const memberSettlements = bill._memberSettlements || {}
-    const isMemberPaid = (id: string) => proofIds.has(id) || manualIds.has(id) || Boolean(memberSettlements[id])
     const pendingMembers = (bill.members || []).filter(
-      m => m.id !== bill.payer_id && !isMemberPaid(m.id)
+      m => m.id !== bill.payer_id && getMemberBillShare(bill, m.id) > 0 && !isMemberPaidOnBill(bill, m.id, currentUserId)
     )
-    const pendingAmount = (bill.items || []).reduce((sum, item) => {
-      const n = (item.members || []).length || 1
-      const pendingShare = (item.members || []).filter(
-        m => m.id !== bill.payer_id && !isMemberPaid(m.id)
-      ).length
-      return sum + (item.price * (item.qty || 1) / n) * pendingShare
-    }, 0)
+    const pendingAmount = pendingMembers.reduce(
+      (sum, m) => roundCents(sum + getMemberBillShare(bill, m.id)),
+      0
+    )
     heroLabel = pendingMembers.length > 0 ? `向 ${pendingMembers.length} 人收` : '已全部收款'
     heroAmount = pendingAmount
-  } else if (bill._hasMeProof || Boolean(bill._memberSettlements?.[currentUserId])) {
+  } else if (isMemberPaidOnBill(bill, currentUserId, currentUserId)) {
     roleTagClass = 'paid'
     roleTagText = bill._memberSettlements?.[currentUserId] ? '✓ 周结算' : '✓ 已付款'
     heroLabel = '已支付'

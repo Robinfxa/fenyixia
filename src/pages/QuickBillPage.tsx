@@ -1,14 +1,14 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../hooks/useAuth'
 import { useToast } from '../hooks/useToast'
 import { useFriends } from '../hooks/useFriends'
 import { useGroups } from '../hooks/useGroups'
 import { useTags } from '../hooks/useTags'
-import { scanReceipt, buildQuickBillPrompt } from '../lib/api/scan'
-import { ICON_COLORS } from '../lib/utils'
+import { mutateBills } from '../hooks/useBills'
+import { generateQuickBill } from '../lib/api/scan'
+import { ICON_COLORS, getLocalISODate } from '../lib/utils'
 import type { Member, Bill, BillItem } from '../lib/types'
-import type { ScanResult, ScanResultItem } from '../lib/api/scan'
 import MemberPickerSheet from '../components/MemberPicker/MemberPickerSheet'
 import BillSheet from '../components/SplitDetail/BillSheet'
 
@@ -59,36 +59,55 @@ export default function QuickBillPage() {
   }, [selectedIds, allMembersById])
 
   // Result
-  const [resultData, setResultData] = useState<ScanResult | null>(null)
-  const [items, setItems] = useState<ScanResultItem[]>([])
   const [prefillBill, setPrefillBill] = useState<Bill | null>(null)
+  const savedNavigatedRef = useRef(false)
 
+  const parseNumericPrice = (raw: number | string | undefined): number => {
+    if (typeof raw === 'number') return raw
+    if (!raw) return NaN
+    const cleaned = String(raw).replace(/[^0-9.-]/g, '')
+    return Number(cleaned)
+  }
+
+  const normalizeAiDate = (rawDate: string | undefined, fallbackIso: string): string => {
+    if (!rawDate) return fallbackIso
+    const trimmed = rawDate.trim()
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed
+    const zhMatch = trimmed.match(/(\d{1,2})月(\d{1,2})日?/)
+    if (zhMatch) {
+      const year = fallbackIso.slice(0, 4)
+      return `${year}-${zhMatch[1]!.padStart(2, '0')}-${zhMatch[2]!.padStart(2, '0')}`
+    }
+    return fallbackIso
+  }
 
   const generate = useCallback(async () => {
     if (!text.trim()) return
     setStep('generating')
     setError('')
+    savedNavigatedRef.current = false
 
     try {
       const memberNames = selectedMembers.map(m => m.name || m.emoji || '?')
-      const currentDate = new Date().toISOString().slice(0, 10)
-      const prompt = buildQuickBillPrompt(text, currentDate, memberNames)
+      const currentDate = getLocalISODate()
 
-      const { result } = await scanReceipt([], prompt)
-
-
-      setResultData(result)
+      const { result } = await generateQuickBill(text.trim(), currentDate, memberNames)
       const resultItems = result.items || []
-      setItems(resultItems)
+      const billItems: BillItem[] = resultItems
+        .map(item => ({
+          name: (item.name || '').trim() || result.title || '消费项目',
+          price: parseNumericPrice(item.price),
+          qty: Number(item.qty) > 0 ? Number(item.qty) : 1,
+          members: [...selectedMembers],
+        }))
+        .filter(item => !isNaN(item.price) && Number.isFinite(item.price))
 
-      // Build a prefilled Bill for BillSheet
-      const billItems: BillItem[] = resultItems.map(item => ({
-        name: item.name,
-        price: Number(item.price),
-        qty: item.qty || 1,
-        members: [...selectedMembers],
-      }))
+      if (billItems.length === 0) {
+        throw new Error('未能从描述中识别出有效金额或项目，请补充具体金额后重试')
+      }
+
       const totalAmount = billItems.reduce((s, i) => s + i.price * i.qty, 0)
+      const finalDate = normalizeAiDate(result.date, currentDate)
 
       setPrefillBill({
         id: '',
@@ -96,10 +115,10 @@ export default function QuickBillPage() {
         title: result.title || '账单',
         description: result.desc || '',
         total_amount: totalAmount,
-        date: result.date || new Date().toISOString().slice(0, 10),
+        date: finalDate,
         payer_id: user?.id || '',
-        payer_name: user?.user_metadata?.name || '',
-        payer_emoji: user?.user_metadata?.emoji || '😀',
+        payer_name: user?.user_metadata?.name || user?.name || '',
+        payer_emoji: user?.user_metadata?.emoji || user?.emoji || '😀',
         payer_email: user?.email || '',
         settled: false,
         color: result.color || ICON_COLORS[result.icon || '🧾'] || 'linear-gradient(135deg,#8E8E93,#636366)',
@@ -116,10 +135,11 @@ export default function QuickBillPage() {
     }
   }, [text, selectedMembers, user])
 
-  const handleBillSaved = useCallback(() => {
-    toast.showToast('账单已保存')
-    setTimeout(() => navigate('/'), 800)
-  }, [navigate, toast])
+  const handleBillSaved = useCallback(async () => {
+    savedNavigatedRef.current = true
+    await mutateBills()
+    navigate('/', { replace: true })
+  }, [navigate])
 
   return (
     <div className="scanner-page">
@@ -187,7 +207,11 @@ export default function QuickBillPage() {
           friends={friends}
           groups={groups}
           tags={tags}
-          onClose={() => { setPrefillBill(null); setStep('input') }}
+          onClose={() => {
+            if (savedNavigatedRef.current) return
+            setPrefillBill(null)
+            setStep('input')
+          }}
           onSaved={handleBillSaved}
         />
       )}

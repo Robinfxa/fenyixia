@@ -162,7 +162,7 @@ export default function InteractiveTrendChart({ data, peakDay }: InteractiveTren
             justifyContent: 'flex-end',
           }}>
             <span style={{ fontSize: 9, color: 'var(--label3)', padding: '0 4px', transform: 'translateY(-100%)' }}>
-              均值 ¥{avg.toFixed(0)}
+              均值 CA${avg.toFixed(0)}
             </span>
           </div>
         )}

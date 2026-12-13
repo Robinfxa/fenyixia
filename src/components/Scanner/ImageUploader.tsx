@@ -11,6 +11,8 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
   const cameraInputRef = useRef<HTMLInputElement>(null)
   const albumInputRef = useRef<HTMLInputElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const mountedRef = useRef<boolean>(true)
 
   const [stream, setStream] = useState<MediaStream | null>(null)
   const [cameraActive, setCameraActive] = useState<boolean>(false)
@@ -36,18 +38,39 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
 
     if (valid.length === 1) {
       const file = valid[0]!
-      const dataUrl = await readFileAsDataUrl(file)
-      const img = new Image()
-      img.onload = () => onImageLoaded(file, img, dataUrl)
-      img.src = dataUrl
+      try {
+        const dataUrl = await readFileAsDataUrl(file)
+        const img = new Image()
+        img.onload = () => {
+          stopCameraTracks(streamRef.current)
+          streamRef.current = null
+          setStream(null)
+          setCameraActive(false)
+          onImageLoaded(file, img, dataUrl)
+        }
+        img.onerror = () => {
+          alert('该图片格式暂无法在浏览器解码（如部分 HEIC 原图），请先截图或转为 JPG/PNG 后重试')
+        }
+        img.src = dataUrl
+      } catch {
+        alert('读取图片失败，请重试')
+      }
     } else {
-      const entries = await Promise.all(
-        valid.map(async file => {
-          const dataUrl = await readFileAsDataUrl(file)
-          return { src: dataUrl, blob: dataUrlToBlob(dataUrl) }
-        })
-      )
-      onMultiLoaded(entries)
+      try {
+        const entries = await Promise.all(
+          valid.map(async file => {
+            const dataUrl = await readFileAsDataUrl(file)
+            return { src: dataUrl, blob: dataUrlToBlob(dataUrl) }
+          })
+        )
+        stopCameraTracks(streamRef.current)
+        streamRef.current = null
+        setStream(null)
+        setCameraActive(false)
+        onMultiLoaded(entries)
+      } catch {
+        alert('读取多张图片失败，请重试')
+      }
     }
   }, [onImageLoaded, onMultiLoaded])
 
@@ -76,7 +99,8 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
   }
 
   // 核心函数：申请/启动摄像头流，支持多层级硬件约束回退
-  const startCamera = useCallback(async (fromUserGesture: boolean = false) => {
+  const startCamera = useCallback(async (fromUserGesture: boolean = false, overrideFacingMode?: 'environment' | 'user') => {
+    const targetMode = overrideFacingMode || facingMode
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       console.warn('[Camera] getUserMedia not supported in current environment')
       setCameraActive(false)
@@ -88,8 +112,9 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
 
     setCameraRequesting(true)
     try {
-      if (stream) {
-        stopCameraTracks(stream)
+      if (streamRef.current) {
+        stopCameraTracks(streamRef.current)
+        streamRef.current = null
       }
 
       let newStream: MediaStream | null = null
@@ -98,7 +123,7 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
       try {
         newStream = await navigator.mediaDevices.getUserMedia({
           video: {
-            facingMode: { ideal: facingMode },
+            facingMode: { ideal: targetMode },
             width: { ideal: 1920 },
             height: { ideal: 1080 },
           },
@@ -109,7 +134,7 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
         // 第 2 阶梯：仅指定理想朝向
         try {
           newStream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: { ideal: facingMode } },
+            video: { facingMode: { ideal: targetMode } },
             audio: false,
           })
         } catch (e2) {
@@ -123,6 +148,13 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
       }
 
       if (!newStream) throw new Error('No video stream obtained')
+
+      if (!mountedRef.current) {
+        stopCameraTracks(newStream)
+        return
+      }
+
+      streamRef.current = newStream
 
       // 立即将 stream 注入 videoRef，防止时序丢帧
       const video = videoRef.current
@@ -143,15 +175,19 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
       }
     } catch (err: any) {
       console.warn('[Camera] Camera stream request failed:', err)
-      setCameraActive(false)
-      // 如果由用户明确手势触发且未能获得网页摄像头流，优雅降级拉起系统原生相机
-      if (fromUserGesture) {
-        cameraInputRef.current?.click()
+      if (mountedRef.current) {
+        setCameraActive(false)
+        // 如果由用户明确手势触发且未能获得网页摄像头流，优雅降级拉起系统原生相机
+        if (fromUserGesture) {
+          cameraInputRef.current?.click()
+        }
       }
     } finally {
-      setCameraRequesting(false)
+      if (mountedRef.current) {
+        setCameraRequesting(false)
+      }
     }
-  }, [facingMode, stream])
+  }, [facingMode])
 
   // 保证只要 stream 发生变动或组件重绘，video 元素都绝对能获得视频源并播放
   useEffect(() => {
@@ -173,19 +209,26 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
     }
   }, [stream])
 
-  // 页面挂载时：自动尝试开启相机（点开即进入拍摄状态）
+  // 页面挂载时：实体小票自动尝试开启相机；卸载时通过 streamRef 彻底释放摄像头硬件
   useEffect(() => {
-    let unmounted = false
-
-    startCamera(false).catch(() => {})
+    mountedRef.current = true
+    if (type === 'physical') {
+      startCamera(false).catch(() => {})
+    } else if (streamRef.current) {
+      stopCameraTracks(streamRef.current)
+      streamRef.current = null
+      setStream(null)
+      setCameraActive(false)
+    }
 
     return () => {
-      unmounted = true
-      if (stream) {
-        stopCameraTracks(stream)
+      mountedRef.current = false
+      if (streamRef.current) {
+        stopCameraTracks(streamRef.current)
+        streamRef.current = null
       }
     }
-  }, [])
+  }, [type])
 
   const handleToggleTorch = async () => {
     if (!stream) return
@@ -201,14 +244,17 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
   }
 
   const handleToggleFacingMode = () => {
-    if (stream) {
-      stopCameraTracks(stream)
+    if (streamRef.current) {
+      stopCameraTracks(streamRef.current)
+      streamRef.current = null
     }
     setStream(null)
     setIsVideoPlaying(false)
     setTorchOn(false)
     setTorchSupported(false)
-    setFacingMode(prev => prev === 'environment' ? 'user' : 'environment')
+    const nextMode = facingMode === 'environment' ? 'user' : 'environment'
+    setFacingMode(nextMode)
+    startCamera(true, nextMode).catch(() => {})
   }
 
   // 点击快门/拍照主动作
@@ -246,9 +292,12 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
                 const file = new File([blob], `receipt_${Date.now()}.jpg`, { type: 'image/jpeg' })
                 const img = new Image()
                 img.onload = () => {
-                  if (stream) {
-                    stopCameraTracks(stream)
+                  if (streamRef.current) {
+                    stopCameraTracks(streamRef.current)
+                    streamRef.current = null
                   }
+                  setStream(null)
+                  setCameraActive(false)
                   onImageLoaded(file, img, dataUrl)
                 }
                 img.src = dataUrl

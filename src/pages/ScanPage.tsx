@@ -1,20 +1,18 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../hooks/useAuth'
-import { useToast } from '../hooks/useToast'
 import { useFriends } from '../hooks/useFriends'
 import { useGroups } from '../hooks/useGroups'
 import { useTags } from '../hooks/useTags'
-import { scanReceipt, buildScanPrompt, uploadReceiptImage, insertReceiptScan, recordTokenUsage } from '../lib/api/scan'
-import { adminGetRole, type AdminRoleResponse } from '../lib/api/admin'
-import { ICON_COLORS } from '../lib/utils'
-import type { Member } from '../lib/types'
-import type { ScanResult as ScanResultType, ScanResultItem } from '../lib/api/scan'
+import { mutateBills } from '../hooks/useBills'
+import { scanReceiptImages } from '../lib/api/scan'
+import { ICON_COLORS, getLocalISODate } from '../lib/utils'
+import type { Member, Bill, BillItem } from '../lib/types'
 import ImageUploader from '../components/Scanner/ImageUploader'
 import CropOverlay from '../components/Scanner/CropOverlay'
+import ScanTypeSelector from '../components/Scanner/ScanTypeSelector'
 import MemberPickerSheet from '../components/MemberPicker/MemberPickerSheet'
 import BillSheet from '../components/SplitDetail/BillSheet'
-import type { Bill, BillItem } from '../lib/types'
 
 type Step = 'upload' | 'crop' | 'preview' | 'member-select' | 'scanning' | 'result' | 'saving'
 
@@ -27,7 +25,6 @@ interface ImageEntry {
 export default function ScanPage() {
   const navigate = useNavigate()
   const { user } = useAuth()
-  const toast = useToast()
 
   const [step, setStep] = useState<Step>('upload')
   const [receiptType, setReceiptType] = useState<'physical' | 'digital'>('physical')
@@ -37,8 +34,21 @@ export default function ScanPage() {
 
   // Temporary state for the image currently being uploaded/cropped
   const [pendingOriginal, setPendingOriginal] = useState<HTMLImageElement | null>(null)
-  const [pendingBlob, setPendingBlob] = useState<Blob | null>(null)
   const [pendingSrc, setPendingSrc] = useState('')
+  const imagesRef = useRef<ImageEntry[]>([])
+  const savedNavigatedRef = useRef(false)
+
+  useEffect(() => {
+    imagesRef.current = images
+  }, [images])
+
+  useEffect(() => {
+    return () => {
+      imagesRef.current.forEach(entry => {
+        if (entry.src.startsWith('blob:')) URL.revokeObjectURL(entry.src)
+      })
+    }
+  }, [])
 
   // Members & Groups & Tags
   const { friends } = useFriends()
@@ -76,22 +86,14 @@ export default function ScanPage() {
   }, [selectedIds, allMembersById])
 
   // Result
-  const [resultData, setResultData] = useState<ScanResultType | null>(null)
-  const [items, setItems] = useState<ScanResultItem[]>([])
   const [prefillBill, setPrefillBill] = useState<Bill | null>(null)
   const [error, setError] = useState('')
   const [userHint, setUserHint] = useState('')
-  const [adminRole, setAdminRole] = useState<AdminRoleResponse | null>(null)
-
-  useEffect(() => {
-    adminGetRole().then(setAdminRole).catch(() => setAdminRole(null))
-  }, [])
 
   // ── Image upload/crop handlers ──
 
   const handleImageLoaded = useCallback((_file: File, img: HTMLImageElement, dataUrl: string) => {
     setPendingOriginal(img)
-    setPendingBlob(null)
     setPendingSrc(dataUrl)
 
     if (receiptType === 'physical') {
@@ -106,8 +108,8 @@ export default function ScanPage() {
 
   const handleCropped = useCallback((blob: Blob) => {
     const src = URL.createObjectURL(blob)
-    setPendingBlob(blob)
-    setPendingSrc(src)
+    setPendingOriginal(null)
+    setPendingSrc('')
     setImages(prev => [...prev, { src, blob }])
     setStep('preview')
   }, [])
@@ -115,19 +117,36 @@ export default function ScanPage() {
   const handleSkipCrop = useCallback(() => {
     // Use the original image data URL as-is
     const blob = dataUrlToBlob(pendingSrc)
+    setPendingOriginal(null)
+    setPendingSrc('')
     setImages(prev => [...prev, { src: pendingSrc, blob }])
     setStep('preview')
   }, [pendingSrc])
 
+  const handleCancelCrop = useCallback(() => {
+    setPendingOriginal(null)
+    setPendingSrc('')
+    setStep(images.length > 0 ? 'preview' : 'upload')
+  }, [images.length])
+
   const handleAddMore = useCallback(() => {
     setPendingOriginal(null)
-    setPendingBlob(null)
     setPendingSrc('')
     setStep('upload')
   }, [])
 
   const removeImage = useCallback((idx: number) => {
-    setImages(prev => prev.filter((_, i) => i !== idx))
+    setImages(prev => {
+      const target = prev[idx]
+      if (target && target.src.startsWith('blob:')) {
+        URL.revokeObjectURL(target.src)
+      }
+      const next = prev.filter((_, i) => i !== idx)
+      if (next.length === 0) {
+        setStep('upload')
+      }
+      return next
+    })
   }, [])
 
   // ── Scan ──
@@ -136,36 +155,56 @@ export default function ScanPage() {
     if (images.length === 0) return
     setStep('scanning')
     setError('')
+    savedNavigatedRef.current = false
 
     try {
       const memberNames = selectedMembers.map(m => m.name || m.emoji || '?')
-      const prompt = buildScanPrompt(receiptType, memberNames, memberNames.length || 1, userHint.trim() || undefined, images.length)
 
       // Convert all image blobs to optimized base64 for fast and lightweight OCR
       const imagePayloads = await Promise.all(
         images.map(img => optimizeImageForOcr(img.blob))
       )
 
-      const { result, usage } = await scanReceipt(imagePayloads, prompt)
-      if (usage && user) recordTokenUsage(user.id, 'scan_receipt', usage)
+      const { result } = await scanReceiptImages(imagePayloads, {
+        receiptType,
+        members: memberNames,
+        userHint: userHint.trim() || undefined,
+      })
 
-      setResultData(result)
       const resultItems = result.items || []
-      setItems(resultItems)
+      const localToday = getLocalISODate()
+      const localYear = localToday.slice(0, 4)
 
-      // Build a prefilled Bill for BillSheet
-      const dateStr = result.date || ''
-      const dateMatch = dateStr.match(/(\d+)月(\d+)日/)
-      const isoDate = dateMatch
-        ? `${new Date().getFullYear()}-${String(dateMatch[1]).padStart(2, '0')}-${String(dateMatch[2]).padStart(2, '0')}`
-        : new Date().toISOString().slice(0, 10)
+      // Parse YYYY-MM-DD or M月D日 safely without UTC shift
+      const dateStr = (result.date || '').trim()
+      let isoDate = localToday
+      if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+        isoDate = dateStr
+      } else {
+        const dateMatch = dateStr.match(/(\d{1,2})月(\d{1,2})日?/)
+        if (dateMatch) {
+          isoDate = `${localYear}-${String(dateMatch[1]).padStart(2, '0')}-${String(dateMatch[2]).padStart(2, '0')}`
+        }
+      }
 
-      const billItems: BillItem[] = resultItems.map(item => ({
-        name: item.name,
-        price: Number(item.price),
-        qty: item.qty || 1,
-        members: [...selectedMembers], // all members assigned by default
-      }))
+      const billItems: BillItem[] = resultItems
+        .map(item => {
+          const rawPrice = typeof item.price === 'number'
+            ? item.price
+            : Number(String(item.price ?? '').replace(/[^0-9.-]/g, ''))
+          const rawQty = Number(item.qty)
+          return {
+            name: (item.name || '').trim() || '商品',
+            price: rawPrice,
+            qty: rawQty > 0 && Number.isFinite(rawQty) ? rawQty : 1,
+            members: [...selectedMembers],
+          }
+        })
+        .filter(item => !isNaN(item.price) && Number.isFinite(item.price))
+
+      if (billItems.length === 0) {
+        throw new Error('未识别到有效商品明细，请确认小票清晰完整后重试')
+      }
 
       const totalAmount = billItems.reduce((s, i) => s + i.price * i.qty, 0)
 
@@ -177,8 +216,8 @@ export default function ScanPage() {
         total_amount: totalAmount,
         date: isoDate,
         payer_id: user?.id || '',
-        payer_name: user?.user_metadata?.name || '',
-        payer_emoji: user?.user_metadata?.emoji || '😀',
+        payer_name: user?.user_metadata?.name || user?.name || '',
+        payer_emoji: user?.user_metadata?.emoji || user?.emoji || '😀',
         payer_email: user?.email || '',
         settled: false,
         color: ICON_COLORS[result.icon || '🧾'] || 'linear-gradient(135deg,#8E8E93,#636366)',
@@ -195,25 +234,28 @@ export default function ScanPage() {
     }
   }, [images, receiptType, selectedMembers, userHint, user])
 
-  // After BillSheet saves, upload receipt image & record scan
   const handleBillSaved = useCallback(async () => {
-    if (!resultData || !user || images.length === 0) return
-    try {
-      const firstImage = images[0]!
-      const ext = firstImage.blob.type === 'image/png' ? 'png' : 'jpg'
-      const imagePath = await uploadReceiptImage(user.id, firstImage.blob, ext)
-      await insertReceiptScan(user.id, imagePath, resultData, '')
-    } catch {
-      // Non-critical: receipt image upload failure shouldn't block navigation
+    savedNavigatedRef.current = true
+    await mutateBills()
+    navigate('/', { replace: true })
+  }, [navigate])
+
+  const handleBack = () => {
+    if (step === 'crop') {
+      handleCancelCrop()
+    } else if (step === 'member-select') {
+      setStep('preview')
+    } else if (step === 'upload' && images.length > 0) {
+      setStep('preview')
+    } else {
+      navigate(-1)
     }
-    toast.showToast('账单已保存')
-    setTimeout(() => navigate('/'), 800)
-  }, [resultData, images, user, navigate, toast])
+  }
 
   return (
     <div className="scanner-page">
       <div className="scanner-header">
-        <button type="button" className="nav-back-btn" onClick={() => navigate(-1)}>‹ 返回</button>
+        <button type="button" className="nav-back-btn" onClick={handleBack}>‹ 返回</button>
         <span className="scanner-title">小票扫描</span>
       </div>
 
@@ -223,45 +265,35 @@ export default function ScanPage() {
             <span>{error}</span>
             <button onClick={() => setError('')} style={{ background: 'none', border: 'none', color: '#fff', cursor: 'pointer', fontSize: 14 }}>✕</button>
           </div>
-          {(error.includes('OpenAI') || error.includes('凭证') || error.includes('API error') || error.includes('额度') || error.includes('quota') || error.includes('429')) && (
-            <div style={{ fontSize: 12, color: 'rgba(255,255,255,0.8)', marginTop: 4 }}>
-              {(adminRole?.is_super_admin || adminRole?.is_sub_admin) ? (
-                <button
-                  onClick={() => navigate('/admin')}
-                  style={{
-                    background: 'rgba(255,255,255,0.25)',
-                    color: '#fff',
-                    border: 'none',
-                    borderRadius: 6,
-                    padding: '6px 12px',
-                    fontSize: 12,
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                  }}
-                >
-                  ⚙️ 前往「管理面板」配置凭证
-                </button>
-              ) : (
-                <span>请联系管理员检查 API 凭证配置</span>
-              )}
+          {(error.includes('OpenAI') || error.includes('Codex') || error.includes('凭证') || error.includes('API error') || error.includes('额度') || error.includes('quota') || error.includes('429') || error.includes('401')) && (
+            <div style={{ fontSize: 12, color: 'rgba(255,255,255,0.85)', marginTop: 4 }}>
+              请联系管理员在「设置 → 管理面板」检查或刷新 AI 凭证配置
             </div>
           )}
         </div>
       )}
 
       {step === 'upload' && (
-        <ImageUploader
-          type={receiptType}
-          onImageLoaded={handleImageLoaded}
-          onMultiLoaded={entries => {
-            setImages(prev => [...prev, ...entries])
-            setStep('preview')
-          }}
-        />
+        <>
+          <ScanTypeSelector value={receiptType} onChange={setReceiptType} />
+          <ImageUploader
+            type={receiptType}
+            onImageLoaded={handleImageLoaded}
+            onMultiLoaded={entries => {
+              setImages(prev => [...prev, ...entries])
+              setStep('preview')
+            }}
+          />
+        </>
       )}
 
       {step === 'crop' && pendingOriginal && (
-        <CropOverlay image={pendingOriginal} onCropped={handleCropped} onSkip={handleSkipCrop} />
+        <CropOverlay
+          image={pendingOriginal}
+          onCropped={handleCropped}
+          onSkip={handleSkipCrop}
+          onCancel={handleCancelCrop}
+        />
       )}
 
       {/* ── Multi-image preview ── */}
@@ -348,7 +380,11 @@ export default function ScanPage() {
           friends={friends}
           groups={groups}
           tags={tags}
-          onClose={() => { setPrefillBill(null); setStep('member-select') }}
+          onClose={() => {
+            if (savedNavigatedRef.current) return
+            setPrefillBill(null)
+            setStep('member-select')
+          }}
           onSaved={handleBillSaved}
         />
       )}

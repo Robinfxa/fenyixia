@@ -1,22 +1,83 @@
+import type { Bill } from './types'
+
+export const CURRENCY_SYMBOL = 'CA$'
+
 /** Round financial amounts to 2 decimal places precisely (penny conservation) */
 export function roundCents(n: number): number {
-  if (typeof n !== 'number' || isNaN(n)) return 0
+  if (typeof n !== 'number' || isNaN(n) || !Number.isFinite(n)) return 0
   return Math.round((n + Number.EPSILON) * 100) / 100
 }
 
 /** Format money as 'CA$ 123' or 'CA$ 123.45', safe against NaN and -0.00 */
 export function fmtMoney(n: number): string {
-  if (typeof n !== 'number' || isNaN(n)) return 'CA$ 0'
+  if (typeof n !== 'number' || isNaN(n) || !Number.isFinite(n)) return `${CURRENCY_SYMBOL} 0`
   const rounded = roundCents(n)
   const normalized = Math.abs(rounded) < 0.00001 ? 0 : rounded
-  return 'CA$ ' + (Number.isInteger(normalized) ? normalized : normalized.toFixed(2))
+  return `${CURRENCY_SYMBOL} ` + (Number.isInteger(normalized) ? normalized : normalized.toFixed(2))
 }
 
-/** ISO date string → Chinese display: '2025-02-19' → '2月19日' */
+/**
+ * Return local calendar date string 'YYYY-MM-DD' without UTC shift
+ * (Fixes North America evening transactions jumping to tomorrow's UTC date).
+ */
+export function getLocalISODate(d: Date = new Date()): string {
+  const year = d.getFullYear()
+  const month = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+/**
+ * ISO date string → Chinese display without timezone shift: '2026-10-12' → '10月12日'
+ * (Never passes 'YYYY-MM-DD' into `new Date()`, which parses as UTC 00:00 and shifts -1 day in Americas).
+ */
 export function fmtISODate(iso: string): string {
   if (!iso) return ''
-  const d = new Date(iso)
-  return (d.getMonth() + 1) + '月' + d.getDate() + '日'
+  const clean = iso.trim().slice(0, 10)
+  const parts = clean.split('-')
+  if (parts.length === 3) {
+    const m = Number(parts[1])
+    const d = Number(parts[2])
+    if (!isNaN(m) && !isNaN(d) && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${m}月${d}日`
+    }
+  }
+  return iso
+}
+
+/**
+ * Exact per-member share calculation on a bill (consistent across HomePage, SummaryCards, BillCard, SplitDetail, and Stats).
+ */
+export function getMemberBillShare(bill: Bill, memberId: string): number {
+  if (!bill || !memberId) return 0
+  if (bill.items && bill.items.length > 0) {
+    let rawShare = 0
+    for (const item of bill.items) {
+      const mems = item.members || []
+      if (mems.length > 0 && mems.some((m) => m.id === memberId)) {
+        rawShare += (Number(item.price) * (Number(item.qty) || 1)) / mems.length
+      }
+    }
+    return roundCents(rawShare)
+  }
+  if (bill.members && bill.members.length > 0 && bill.members.some((m) => m.id === memberId)) {
+    return roundCents(bill.total_amount / bill.members.length)
+  }
+  return 0
+}
+
+/**
+ * Canonical check whether a non-payer member has settled their share on a bill
+ * (covers full-bill settled, payment proof, manual mark, and confirmed weekly settlement cycle).
+ */
+export function isMemberPaidOnBill(bill: Bill, memberId: string, currentUserId?: string): boolean {
+  if (!bill || !memberId) return false
+  if (bill.settled || bill.payer_id === memberId) return true
+  if (bill._proofUserIds?.has(memberId)) return true
+  if (currentUserId && memberId === currentUserId && bill._hasMeProof) return true
+  if (bill._manualPaidUserIds?.has(memberId)) return true
+  if (bill._memberSettlements && Boolean(bill._memberSettlements[memberId])) return true
+  return false
 }
 
 export const ICON_COLORS: Record<string, string> = {
@@ -34,13 +95,10 @@ export const ICON_COLORS: Record<string, string> = {
 
 /**
  * Cross-platform clipboard copy with comprehensive mobile fallback
- * Works across iOS Safari (even in private mode or delayed microtasks),
- * Android Chrome, in-app WebViews (WeChat, etc.), and desktop.
  */
 export async function copyToClipboard(text: string): Promise<boolean> {
   if (!text) return false
 
-  // 1. Try modern navigator.clipboard.writeText if available and secure
   if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     try {
       await navigator.clipboard.writeText(text)
@@ -50,11 +108,9 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     }
   }
 
-  // 2. Fallback to execCommand('copy') with specialized iOS Safari selection handling
   try {
     const textarea = document.createElement('textarea')
     textarea.value = text
-    // Essential iOS attributes:
     textarea.style.position = 'fixed'
     textarea.style.top = '0'
     textarea.style.left = '0'
@@ -65,15 +121,14 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     textarea.style.outline = 'none'
     textarea.style.boxShadow = 'none'
     textarea.style.background = 'transparent'
-    textarea.style.fontSize = '16px' // Prevents iOS Safari from zooming into the viewport
+    textarea.style.fontSize = '16px'
     textarea.setAttribute('readonly', '')
-    textarea.style.opacity = '0.01' // Not 0, as some webviews ignore 0-opacity selection
+    textarea.style.opacity = '0.01'
     textarea.style.pointerEvents = 'none'
     textarea.style.zIndex = '-9999'
 
     document.body.appendChild(textarea)
 
-    // iOS WebKit selection range
     const range = document.createRange()
     range.selectNodeContents(textarea)
     const selection = window.getSelection()
@@ -97,7 +152,6 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     console.error('execCommand copy failed:', err)
   }
 
-  // 3. Fallback prompt if both programmatic approaches fail (e.g. strict iframe/permission sandbox)
   try {
     if (typeof window !== 'undefined' && typeof window.prompt === 'function') {
       window.prompt('请长按复制下方内容：', text)

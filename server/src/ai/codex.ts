@@ -6,6 +6,23 @@ import crypto from 'node:crypto';
 import { db } from '../db/index.js';
 import { LunaMessage, LunaResponse, CallLunaOptions } from './openai.js';
 
+const SAFE_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'LANG',
+  'LC_ALL',
+  'TMPDIR',
+  'CODEX_HOME',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+  'HTTPS_PROXY',
+  'HTTP_PROXY',
+  'NO_PROXY',
+];
+
 export function getCodexDir(): string {
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   if (!fs.existsSync(codexHome)) {
@@ -14,14 +31,38 @@ export function getCodexDir(): string {
   return codexHome;
 }
 
-export function isCodexCliAvailable(): boolean {
+function getIsolatedSandboxWorkdir(): string {
+  const workdir = path.join(os.tmpdir(), 'fenyixia_codex_sandbox');
+  if (!fs.existsSync(workdir)) {
+    fs.mkdirSync(workdir, { recursive: true, mode: 0o700 });
+  }
+  return workdir;
+}
+
+function buildMinimalChildEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of SAFE_ENV_KEYS) {
+    if (process.env[key] !== undefined) {
+      env[key] = process.env[key];
+    }
+  }
+  return env;
+}
+
+function writeAuthJsonAtomic(authPath: string, authData: any): void {
+  const tmpPath = `${authPath}.tmp-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(authData, null, 2), { mode: 0o600 });
+  fs.renameSync(tmpPath, authPath);
+}
+
+export async function isCodexCliAvailable(): Promise<boolean> {
   try {
     const whichCmd = process.platform === 'win32' ? 'where' : 'which';
     const result = spawn(whichCmd, ['codex'], { stdio: 'pipe' });
-    return new Promise<boolean>((resolve) => {
+    return await new Promise<boolean>((resolve) => {
       result.on('close', (code) => resolve(code === 0));
       result.on('error', () => resolve(false));
-    }) as any;
+    });
   } catch {
     return false;
   }
@@ -68,17 +109,12 @@ export async function syncDbFromCodexAuth(authData?: any): Promise<boolean> {
 
 /**
  * Sync ChatGPT Codex OAuth token from DuckDB into ~/.codex/auth.json
- * so official `codex` CLI runtime can execute seamlessly using subscription quota.
- *
- * @param force If true, always overwrites ~/.codex/auth.json from DB (e.g. after fresh OAuth login).
- *              If false, checks if auth.json already has valid tokens and syncs them to DB instead of clobbering.
  */
 export async function syncCodexAuthFromDb(force = false): Promise<boolean> {
   try {
     const codexDir = getCodexDir();
     const authPath = path.join(codexDir, 'auth.json');
 
-    // If not forced and auth.json already exists with valid token, sync auth.json -> DB to preserve Codex CLI's rotated tokens
     if (!force && fs.existsSync(authPath)) {
       try {
         const raw = fs.readFileSync(authPath, 'utf8');
@@ -88,7 +124,7 @@ export async function syncCodexAuthFromDb(force = false): Promise<boolean> {
           return true;
         }
       } catch {
-        // If file is unparseable or corrupted, fall through to re-create from DB
+        // Re-create from DB if corrupted
       }
     }
 
@@ -98,13 +134,11 @@ export async function syncCodexAuthFromDb(force = false): Promise<boolean> {
     let token = '';
     let refreshToken = '';
     let idToken = '';
-    let email = '';
     let authMode = '';
     for (const r of rows) {
       if (r.key === 'openai_token') token = r.value;
       if (r.key === 'openai_refresh_token') refreshToken = r.value;
       if (r.key === 'openai_id_token') idToken = r.value;
-      if (r.key === 'openai_account_email') email = r.value;
       if (r.key === 'openai_auth_mode') authMode = r.value;
     }
 
@@ -133,7 +167,7 @@ export async function syncCodexAuthFromDb(force = false): Promise<boolean> {
       },
     };
 
-    fs.writeFileSync(authPath, JSON.stringify(authData, null, 2), { mode: 0o600 });
+    writeAuthJsonAtomic(authPath, authData);
     return true;
   } catch (err) {
     console.warn('[Codex] Failed to sync auth from DB:', err);
@@ -142,7 +176,8 @@ export async function syncCodexAuthFromDb(force = false): Promise<boolean> {
 }
 
 /**
- * Execute prompt via official OpenAI Codex CLI runtime
+ * Execute prompt via official OpenAI Codex CLI runtime inside a strict read-only sandbox
+ * with isolated working directory and stripped environment secrets.
  */
 export async function callCodex(
   messages: LunaMessage[],
@@ -153,7 +188,7 @@ export async function callCodex(
 
   const tempFiles: string[] = [];
   const imageFiles: string[] = [];
-  let promptText = '';
+  let promptText = '【系统安全约束】：本次任务为纯文本/图像结构化解析任务，严禁调用任何本地 shell 命令、文件读取或外部工具，仅根据下方输入直接回答。\n';
 
   for (const m of messages) {
     if (typeof m.content === 'string') {
@@ -171,7 +206,7 @@ export async function callCodex(
               const ext = matches[1] === 'jpeg' ? 'jpg' : matches[1];
               const base64Data = matches[2];
               const tempImg = path.join(os.tmpdir(), `codex_img_${crypto.randomUUID()}.${ext}`);
-              fs.writeFileSync(tempImg, Buffer.from(base64Data, 'base64'));
+              fs.writeFileSync(tempImg, Buffer.from(base64Data, 'base64'), { mode: 0o600 });
               tempFiles.push(tempImg);
               imageFiles.push(tempImg);
             }
@@ -188,6 +223,7 @@ export async function callCodex(
   const outputFile = path.join(os.tmpdir(), `codex_out_${crypto.randomUUID()}.txt`);
   tempFiles.push(outputFile);
 
+  const sandboxWorkdir = getIsolatedSandboxWorkdir();
   const targetModel = model || 'gpt-5.6-luna';
   const args = [
     'exec',
@@ -195,7 +231,12 @@ export async function callCodex(
     '--skip-git-repo-check',
     '--ignore-user-config',
     '--ignore-rules',
-    '--dangerously-bypass-approvals-and-sandbox',
+    '-s',
+    'read-only',
+    '-C',
+    sandboxWorkdir,
+    '-c',
+    'shell_environment_policy.inherit="none"',
     '-c',
     'model_reasoning_effort="none"',
     '-m',
@@ -207,39 +248,46 @@ export async function callCodex(
   for (const img of imageFiles) {
     args.push('-i', img);
   }
-  // Read prompt from stdin
   args.push('-');
 
-  return new Promise<LunaResponse>((resolve, reject) => {
-    const startTime = Date.now();
-    let stdoutData = '';
-    let stderrData = '';
+  const startTime = Date.now();
 
-    console.log(`[Codex] Spawning codex exec for model=${targetModel}, images=${imageFiles.length}, promptLen=${promptText.length}`);
+  return new Promise<LunaResponse>((resolve, reject) => {
+    console.log(`[Codex] Spawning sandboxed codex exec for model=${targetModel}, images=${imageFiles.length}, promptLen=${promptText.length}`);
 
     const proc = spawn('codex', args, {
-      env: {
-        ...process.env,
-        CODEX_HOME: getCodexDir(),
-      },
+      cwd: sandboxWorkdir,
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: buildMinimalChildEnv(),
     });
+
+    let stdoutData = '';
+    let stderrData = '';
+    let forceKillTimer: NodeJS.Timeout | null = null;
 
     const timeout = setTimeout(() => {
       proc.kill('SIGTERM');
-      reject(new Error('Codex CLI 执行超时 (120s)'));
-    }, 120_000);
+      forceKillTimer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {}
+      }, 5_000);
+      forceKillTimer.unref();
+      cleanupTempFiles(tempFiles);
+      reject(new Error('Codex 模型识别响应超时（超过 180 秒）'));
+    }, 180_000);
 
-    proc.stdout.on('data', (d) => {
-      stdoutData += d.toString();
+    proc.stdout.on('data', (chunk) => {
+      stdoutData += chunk.toString();
     });
 
-    proc.stderr.on('data', (d) => {
-      stderrData += d.toString();
+    proc.stderr.on('data', (chunk) => {
+      stderrData += chunk.toString();
     });
 
     proc.on('error', (err: any) => {
       clearTimeout(timeout);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
       cleanupTempFiles(tempFiles);
       if (err.code === 'ENOENT') {
         reject(new Error('服务器未找到 codex 命令，请先运行: npm install -g @openai/codex'));
@@ -250,6 +298,7 @@ export async function callCodex(
 
     proc.on('close', async (code) => {
       clearTimeout(timeout);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
       let content = '';
 
       if (fs.existsSync(outputFile)) {
@@ -259,8 +308,6 @@ export async function callCodex(
       }
 
       cleanupTempFiles(tempFiles);
-
-      // Sync back any updated tokens if codex refreshed during execution
       await syncDbFromCodexAuth();
 
       const duration = Date.now() - startTime;
@@ -281,22 +328,29 @@ export async function callCodex(
 
       const combinedErr = (stderrData + '\n' + stdoutData).trim();
 
+      const isRevokedToken =
+        stderrData.includes('refresh_token_reused') ||
+        stderrData.includes('Your refresh token has already been used');
+
       const isAuthError =
-        combinedErr.includes('refresh_token_reused') ||
-        combinedErr.includes('token_expired') ||
-        combinedErr.includes('Failed to refresh token') ||
-        combinedErr.includes('Please log out and sign in again') ||
-        combinedErr.includes('Provided authentication token is expired') ||
-        combinedErr.includes('401 Unauthorized');
+        isRevokedToken ||
+        stderrData.includes('Provided authentication token is expired') ||
+        stderrData.includes('Please log out and sign in again');
 
       if (isAuthError) {
-        try {
-          const codexDir = getCodexDir();
-          const authPath = path.join(codexDir, 'auth.json');
-          if (fs.existsSync(authPath)) fs.unlinkSync(authPath);
-        } catch {}
+        if (isRevokedToken) {
+          try {
+            const codexDir = getCodexDir();
+            const authPath = path.join(codexDir, 'auth.json');
+            if (fs.existsSync(authPath)) fs.unlinkSync(authPath);
+          } catch {}
+        }
 
-        reject(new Error('OpenAI Codex 授权已过期（或已被刷新）。请管理员前往「管理后台 (/admin)」的 OpenAI/Codex 设置中，点击重新获取设备码并完成一次授权绑定。'));
+        reject(
+          new Error(
+            'OpenAI Codex 授权已过期（或已被刷新）。请管理员前往「管理后台 (/admin)」的 OpenAI/Codex 设置中，点击重新获取设备码并完成一次授权绑定。'
+          )
+        );
         return;
       }
 
@@ -305,7 +359,7 @@ export async function callCodex(
       } else if (combinedErr.includes('not supported when using Codex with a ChatGPT account')) {
         reject(new Error(`模型 ${targetModel} 在 ChatGPT 账户模式下不支持，建议使用 gpt-5.6-luna`));
       } else {
-        reject(new Error(`Codex 执行失败 (退出码 ${code}): ${combinedErr || '未获取到模型输出'}`));
+        reject(new Error(`Codex 执行失败 (退出码 ${code}): ${(combinedErr || '未获取到模型输出').slice(0, 400)}`));
       }
     });
 

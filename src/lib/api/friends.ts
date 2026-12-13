@@ -1,12 +1,12 @@
-import { api } from '../apiClient';
+import { api, getAuthToken } from '../apiClient';
 import type { Member } from '../types';
-import { getCurrentUser } from './auth';
 import { getInitial, getPinyinSortKey } from '../pinyin';
 
 export interface FriendWithAlias extends Member {
   friendship_id: string;
   alias?: string;
   email?: string;
+  avatar_url?: string | null;
   _pinyinInitial?: string;
   _pinyinSortKey?: string;
 }
@@ -20,23 +20,16 @@ export interface FriendRequest {
   user: { id: string; name: string; emoji: string } | null;
 }
 
-export interface SearchUserResult {
-  id: string;
-  name: string;
-  emoji: string;
-}
-
 export type AddFriendResult =
   | { type: 'request_sent' }
   | { type: 'auto_accepted' }
   | { type: 'already_friends' }
   | { type: 'already_requested' }
-  | { type: 'invited'; email: string }
-  | { type: 'already_invited'; email: string };
+  | { type: 'invited'; email: string; token?: string }
+  | { type: 'already_invited'; email: string; token?: string };
 
 export async function getFriends(): Promise<FriendWithAlias[]> {
-  const user = await getCurrentUser();
-  if (!user) return [];
+  if (!getAuthToken()) return [];
 
   const res = await api.get<{ friends: any[] }>('/api/friends');
   const rawFriends = res.friends || [];
@@ -49,6 +42,7 @@ export async function getFriends(): Promise<FriendWithAlias[]> {
       emoji: u.emoji,
       color: u.color,
       email: u.email,
+      avatar_url: u.avatar_url || null,
       friendship_id: u.friendship_id,
       alias,
       _pinyinInitial: getInitial(alias || u.name || ''),
@@ -63,25 +57,6 @@ export async function updateFriendAlias(
   alias: string
 ): Promise<void> {
   await api.put(`/api/friends/${friendshipId}/alias`, { alias });
-}
-
-export async function searchUserByEmail(email: string): Promise<SearchUserResult | null> {
-  const user = await getCurrentUser();
-  if (!user) throw new Error('未登录');
-  if (email === user.email) throw new Error('不能添加自己为好友');
-
-  const res = await api.get<{ user: any }>('/api/auth/search', { params: { email } });
-  if (!res.user) return null;
-  return {
-    id: res.user.id,
-    name: res.user.name,
-    emoji: res.user.emoji,
-  };
-}
-
-export async function sendFriendRequest(toUserId: string): Promise<'sent' | 'auto_accepted'> {
-  const res = await api.post<AddFriendResult>('/api/friends/add', { email: toUserId });
-  return res.type === 'auto_accepted' ? 'auto_accepted' : 'sent';
 }
 
 export async function getReceivedRequests(): Promise<FriendRequest[]> {
@@ -109,4 +84,3 @@ export async function addFriend(email: string): Promise<AddFriendResult> {
 export async function deleteFriend(friendshipId: string): Promise<void> {
   await api.delete(`/api/friends/${friendshipId}`);
 }
-

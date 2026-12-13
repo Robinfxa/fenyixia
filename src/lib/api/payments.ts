@@ -15,6 +15,10 @@ export async function getPaymentProofs(billId: string): Promise<PaymentProof[]> 
   return res.proofs || [];
 }
 
+export async function deletePaymentProof(proofId: string): Promise<void> {
+  await api.delete(`/api/payments/proofs/${proofId}`);
+}
+
 export async function toggleManualPayment(billId: string, userId: string): Promise<boolean> {
   const res = await api.post<{ settled: boolean }>('/api/payments/manual/toggle', {
     bill_id: billId,

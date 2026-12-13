@@ -157,4 +157,30 @@ export async function adminRemoveSubAdmin(email: string): Promise<{ success: boo
   return await api.delete(`/api/admin/sub-admins/${encodeURIComponent(email)}`);
 }
 
+export interface BackupEntry {
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
+  dateStr: string;
+  hasSha256: boolean;
+}
+
+export interface AdminBackupsResponse {
+  config: {
+    backup_dir: string;
+    retention_days: number;
+    timezone: string;
+    schedule_hour: number;
+  };
+  backups: BackupEntry[];
+}
+
+export async function adminGetBackups(): Promise<AdminBackupsResponse> {
+  return await api.get<AdminBackupsResponse>('/api/admin/backups');
+}
+
+export async function adminRunBackup(): Promise<{ success: boolean; backup: { filename: string; sizeBytes: number; localTime?: string; deletedOldBackups?: string[] } }> {
+  return await api.post('/api/admin/backups/run');
+}
+
 

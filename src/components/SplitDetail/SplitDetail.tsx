@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import type { Bill, PaymentProof, Member, BillDispute } from '../../lib/types'
-import { fmtMoney, fmtISODate, copyToClipboard } from '../../lib/utils'
+import { fmtMoney, fmtISODate, copyToClipboard, getMemberBillShare, roundCents } from '../../lib/utils'
+import { resolveUploadUrl } from '../../lib/apiClient'
 import { toggleSettled, deleteBill } from '../../lib/api/bills'
-import { getPaymentProofs, uploadPaymentProof, toggleManualPayment, getManualPayments } from '../../lib/api/payments'
+import { getPaymentProofs, uploadPaymentProof, deletePaymentProof, toggleManualPayment, getManualPayments } from '../../lib/api/payments'
 import { fetchDispute, resolveDispute, updateDispute } from '../../lib/api/disputes'
 import { useAngerStorm } from '../../hooks/useAngerStorm'
 import { useFriends } from '../../hooks/useFriends'
@@ -26,6 +27,7 @@ interface SplitDetailProps {
 export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }: SplitDetailProps) {
   const [proofs, setProofs] = useState<PaymentProof[]>([])
   const [uploading, setUploading] = useState(false)
+  const [busyAction, setBusyAction] = useState(false)
   const [showEdit, setShowEdit] = useState(false)
   const [showDispute, setShowDispute] = useState(false)
   const [dispute, setDispute] = useState<BillDispute | null>(bill._dispute || null)
@@ -88,7 +90,10 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
   useEffect(() => {
     getPaymentProofs(bill.id).then(setProofs).catch(console.error)
     getManualPayments(bill.id).then(setManualPaid).catch(console.error)
-    if (!bill._dispute) {
+    if (bill._dispute) {
+      setDispute(bill._dispute)
+      if (bill._dispute.suggested_items) setEditableItems(bill._dispute.suggested_items)
+    } else {
       fetchDispute(bill.id).then(d => {
         setDispute(d)
         if (d?.suggested_items) setEditableItems(d.suggested_items)
@@ -96,17 +101,78 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
     }
   }, [bill.id, bill._dispute])
 
+  useEffect(() => {
+    if (bill._manualPaidUserIds) {
+      setManualPaid(new Set(bill._manualPaidUserIds))
+    }
+  }, [bill._manualPaidUserIds])
+
   const handleToggleSettled = async () => {
-    await toggleSettled(bill.id, !bill.settled)
-    onRefresh()
-    onClose()
+    if (busyAction) return
+    setBusyAction(true)
+    try {
+      await toggleSettled(bill.id, !bill.settled)
+      onRefresh()
+      onClose()
+    } catch (err: any) {
+      showToast(err?.message || '更新结清状态失败')
+    } finally {
+      setBusyAction(false)
+    }
   }
 
   const handleDelete = async () => {
+    if (busyAction) return
     if (!confirm('确定删除这笔账单？')) return
-    await deleteBill(bill.id)
-    onRefresh()
-    onClose()
+    setBusyAction(true)
+    try {
+      await deleteBill(bill.id)
+      onRefresh()
+      onClose()
+    } catch (err: any) {
+      showToast(err?.message || '删除账单失败')
+    } finally {
+      setBusyAction(false)
+    }
+  }
+
+  const handleToggleManualPaid = async (member: Member, e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (busyAction || !isPayer || bill.settled) return
+    setBusyAction(true)
+    try {
+      const nextSettled = await toggleManualPayment(bill.id, member.id)
+      const updatedManual = await getManualPayments(bill.id)
+      setManualPaid(updatedManual)
+      onRefresh()
+      showToast(nextSettled ? `已标记 ${member.name} 为已付款` : `已取消 ${member.name} 的手动付款标记`)
+    } catch (err: any) {
+      showToast(err?.message || '操作失败')
+    } finally {
+      setBusyAction(false)
+    }
+  }
+
+  const handleDeleteProof = async (proof: PaymentProof, e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (busyAction || bill.settled) return
+    const isMine = proof.user_id === currentUserId
+    const confirmText = isMine
+      ? '确定撤回你上传的付款凭证吗？撤回后该笔状态将恢复为待付款。'
+      : `确定驳回并删除 ${proof.user?.name || '成员'} 上传的付款凭证吗？`
+    if (!confirm(confirmText)) return
+    setBusyAction(true)
+    try {
+      await deletePaymentProof(proof.id)
+      const updated = await getPaymentProofs(bill.id)
+      setProofs(updated)
+      onRefresh()
+      showToast(isMine ? '已撤回付款凭证' : '已驳回付款凭证')
+    } catch (err: any) {
+      showToast(err?.message || '删除凭证失败')
+    } finally {
+      setBusyAction(false)
+    }
   }
 
   const handleUploadProof = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -118,10 +184,13 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
       const updated = await getPaymentProofs(bill.id)
       setProofs(updated)
       onRefresh()
-    } catch (err) {
+      showToast('凭证已上传')
+    } catch (err: any) {
       console.error('Upload failed:', err)
+      showToast(err?.message || '凭证上传失败')
     } finally {
       setUploading(false)
+      e.target.value = ''
     }
   }
 
@@ -134,8 +203,9 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
       setProofs(updated)
       onRefresh()
       showToast('凭证已上传')
-    } catch (err) {
+    } catch (err: any) {
       console.error('Upload failed:', err)
+      showToast(err?.message || '凭证上传失败')
     } finally {
       setUploading(false)
     }
@@ -153,7 +223,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
     }
     document.addEventListener('paste', onPaste)
     return () => document.removeEventListener('paste', onPaste)
-  }, [isPayer, bill.settled, doUploadBlob])
+  }, [isPayer, bill.settled, manualPaid, currentUserId, doUploadBlob])
 
   const handleAnger = () => {
     protestBill(bill.id)
@@ -169,7 +239,8 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
   }
 
   const handleResolveDispute = async (accepted: boolean) => {
-    if (!dispute) return
+    if (!dispute || busyAction) return
+    setBusyAction(true)
     try {
       await resolveDispute(
         dispute.id,
@@ -183,8 +254,11 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
       setEditableItems([])
       onRefresh()
       showToast(accepted ? '已接受修改' : '已拒绝质疑')
-    } catch (err) {
+    } catch (err: any) {
       console.error('Resolve dispute failed:', err)
+      showToast(err?.message || '处理质疑失败')
+    } finally {
+      setBusyAction(false)
     }
   }
 
@@ -221,26 +295,27 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
     }
   }
 
-  // Calculate per-member shares
+  // Calculate per-member shares (penny-rounded consistently with backend & cards)
   const memberShares: Record<string, number> = {}
-  bill.items.forEach(item => {
-    const n = item.members.length || 1
-    const share = (item.price * item.qty) / n
-    item.members.forEach(m => {
-      memberShares[m.id] = (memberShares[m.id] || 0) + share
-    })
+  bill.members.forEach(m => {
+    memberShares[m.id] = getMemberBillShare(bill, m.id)
   })
 
   // Role banner
   let bannerClass: string
   let bannerText: string
   let bannerAmount: number
-  const collectTotal = Object.entries(memberShares)
-    .filter(([id]) => id !== bill.payer_id)
-    .reduce((s, [, v]) => s + v, 0)
+  const collectTotal = roundCents(
+    Object.entries(memberShares)
+      .filter(([id]) => id !== bill.payer_id)
+      .reduce((s, [, v]) => s + v, 0)
+  )
 
-  const proofUserIds = bill._proofUserIds || new Set<string>()
-  const nonPayerMembers = bill.members.filter(m => m.id !== bill.payer_id)
+  const proofUserIds = new Set<string>([
+    ...(bill._proofUserIds ? Array.from(bill._proofUserIds) : []),
+    ...proofs.map(p => p.user_id),
+  ])
+  const nonPayerMembers = bill.members.filter(m => m.id !== bill.payer_id && (memberShares[m.id] || 0) > 0)
   const isMemberSettledOrPaid = (id: string) =>
     proofUserIds.has(id) || manualPaid.has(id) || Boolean(bill._memberSettlements?.[id])
 
@@ -248,9 +323,13 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
     nonPayerMembers.every(m => isMemberSettledOrPaid(m.id))
 
   // Amount still outstanding (exclude already paid/settled members)
-  const pendingTotal = Object.entries(memberShares)
-    .filter(([id]) => id !== bill.payer_id && !isMemberSettledOrPaid(id))
-    .reduce((s, [, v]) => s + v, 0)
+  const pendingTotal = roundCents(
+    Object.entries(memberShares)
+      .filter(([id]) => id !== bill.payer_id && !isMemberSettledOrPaid(id))
+      .reduce((s, [, v]) => s + v, 0)
+  )
+
+  const hasMyProof = proofUserIds.has(currentUserId) || Boolean(bill._hasMeProof)
 
   const isMeSettledInCycle = Boolean(bill._memberSettlements?.[currentUserId])
 
@@ -274,11 +353,11 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
     bannerClass = allCollected ? 'paid' : 'collect'
     bannerText = allCollected ? '✅ 已收齐，可标记结清' : '💰 你是垫付人，待收款'
     bannerAmount = allCollected ? collectTotal : pendingTotal
-  } else if (bill._hasMeProof || manualPaid.has(currentUserId) || isMeSettledInCycle) {
+  } else if (hasMyProof || manualPaid.has(currentUserId) || isMeSettledInCycle) {
     bannerClass = 'paid'
     bannerText = isMeSettledInCycle
       ? '✓ 你已通过每周清账结清'
-      : bill._hasMeProof
+      : hasMyProof
       ? '✓ 你已上传付款凭证'
       : '✓ 垫付人已标记你为已付款'
     bannerAmount = memberShares[currentUserId] || 0
@@ -340,7 +419,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                         <div key={idx} className="dispute-diff-item">
                           <div className="dispute-diff-name">{sItem.name}</div>
                           <div className="dispute-diff-members">
-                            {bill.members.filter(m => m.id !== bill.payer_id).map(m => {
+                            {bill.members.map(m => {
                               const isSelected = sItem.member_ids.includes(m.id)
                               return (
                                 <span
@@ -365,7 +444,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                           <div key={idx} className="dispute-diff-item">
                             <div className="dispute-diff-name">{sItem.name}</div>
                             <div className="dispute-diff-members">
-                              {bill.members.filter(m => m.id !== bill.payer_id).map(m => {
+                              {bill.members.map(m => {
                                 const wasIn = origIds.has(m.id)
                                 const nowIn = newIds.has(m.id)
                                 let cls = 'dispute-diff-chip'
@@ -425,8 +504,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                 {bill.members.map(m => {
                   const share = memberShares[m.id] || 0
                   const isMe = m.id === currentUserId
-                  const proofUsers = bill._proofUserIds || new Set<string>()
-                  const hasProof = proofUsers.has(m.id)
+                  const hasProof = proofUserIds.has(m.id)
                   const isManualPaid = manualPaid.has(m.id)
                   const isMemberPayer = m.id === bill.payer_id
 
@@ -477,8 +555,30 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                             <span style={{ fontSize: 11 }}>›</span>
                           </span>
                         ) : !isMemberPayer && isPaid ? (
-                          <span className="detail-summary-paid-badge">✓ 已付</span>
+                          <span className="detail-summary-paid-badge">
+                            {hasProof ? '✓ 已传凭证' : isManualPaid ? '✓ 手动已付' : '✓ 已付'}
+                          </span>
                         ) : null}
+                        {isPayer && !isMemberPayer && !bill.settled && !memberSettlement && !hasProof && share > 0 && (
+                          <button
+                            type="button"
+                            disabled={busyAction}
+                            onClick={(e) => handleToggleManualPaid(m, e)}
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 600,
+                              padding: '2px 7px',
+                              borderRadius: 6,
+                              border: isManualPaid ? '1px solid var(--sep)' : '1px solid rgba(48, 209, 88, 0.35)',
+                              background: isManualPaid ? 'var(--bg3)' : 'rgba(48, 209, 88, 0.12)',
+                              color: isManualPaid ? 'var(--label2)' : 'var(--green)',
+                              cursor: busyAction ? 'default' : 'pointer',
+                              fontFamily: 'inherit',
+                            }}
+                          >
+                            {isManualPaid ? '取消手动' : '标记已付'}
+                          </button>
+                        )}
                       </div>
                       <div className="detail-summary-amount">
                         {isMemberPayer ? (
@@ -517,22 +617,40 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                             <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--green)', display: 'flex', alignItems: 'center', gap: 4 }}>
                               <span>✓</span> 已上传付款凭证
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => fileInputRef.current?.click()}
-                              disabled={uploading}
-                              style={{
-                                background: 'var(--bg3)',
-                                border: '1px solid var(--sep)',
-                                borderRadius: 8,
-                                padding: '4px 10px',
-                                fontSize: 12,
-                                color: 'var(--label2)',
-                                cursor: 'pointer',
-                              }}
-                            >
-                              {uploading ? '上传中...' : '更换凭证'}
-                            </button>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <button
+                                type="button"
+                                onClick={() => fileInputRef.current?.click()}
+                                disabled={uploading || busyAction}
+                                style={{
+                                  background: 'var(--bg3)',
+                                  border: '1px solid var(--sep)',
+                                  borderRadius: 8,
+                                  padding: '4px 10px',
+                                  fontSize: 12,
+                                  color: 'var(--label2)',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                {uploading ? '上传中...' : '更换凭证'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => handleDeleteProof(myProof, e)}
+                                disabled={uploading || busyAction}
+                                style={{
+                                  background: 'rgba(255, 69, 58, 0.12)',
+                                  border: '1px solid rgba(255, 69, 58, 0.3)',
+                                  borderRadius: 8,
+                                  padding: '4px 10px',
+                                  fontSize: 12,
+                                  color: 'var(--red)',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                撤回
+                              </button>
+                            </div>
                           </div>
                           {/* Prominent readable thumbnail */}
                           <div
@@ -552,7 +670,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                             }}
                           >
                             <img
-                              src={myProof.image_url}
+                              src={resolveUploadUrl(myProof.image_url)}
                               alt="我的付款凭证缩略图"
                               style={{
                                 width: '100%',
@@ -647,7 +765,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                         >
                           <img
                             className="proof-thumb"
-                            src={p.image_url}
+                            src={resolveUploadUrl(p.image_url)}
                             alt="凭证缩略图"
                             style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
                           />
@@ -668,20 +786,42 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                           </div>
                         </div>
                         <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                             <div style={{ fontWeight: 600, fontSize: 14 }}>{p.user?.emoji} {p.user?.name}</div>
-                            <span
-                              style={{
-                                fontSize: 11,
-                                color: 'var(--blue)',
-                                background: 'rgba(10, 132, 255, 0.08)',
-                                padding: '2px 8px',
-                                borderRadius: 6,
-                                fontWeight: 600,
-                              }}
-                            >
-                              弹窗查看
-                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              {(isPayer || p.user_id === currentUserId) && !bill.settled && (
+                                <button
+                                  type="button"
+                                  disabled={busyAction}
+                                  onClick={(e) => handleDeleteProof(p, e)}
+                                  style={{
+                                    fontSize: 11,
+                                    color: 'var(--red)',
+                                    background: 'rgba(255, 69, 58, 0.12)',
+                                    border: '1px solid rgba(255, 69, 58, 0.25)',
+                                    padding: '2px 8px',
+                                    borderRadius: 6,
+                                    fontWeight: 600,
+                                    cursor: 'pointer',
+                                    fontFamily: 'inherit',
+                                  }}
+                                >
+                                  {p.user_id === currentUserId ? '撤回' : '驳回'}
+                                </button>
+                              )}
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  color: 'var(--blue)',
+                                  background: 'rgba(10, 132, 255, 0.08)',
+                                  padding: '2px 8px',
+                                  borderRadius: 6,
+                                  fontWeight: 600,
+                                }}
+                              >
+                                弹窗查看
+                              </span>
+                            </div>
                           </div>
                           <div style={{ fontSize: 11, color: 'var(--label3)', marginTop: 4 }}>
                             {new Date(p.created_at).toLocaleString('zh-CN')}
@@ -700,18 +840,28 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                     <button
                       className={bill.settled ? 'detail-btn-settled' : 'detail-btn-settle'}
                       onClick={handleToggleSettled}
+                      disabled={busyAction}
                     >
                       {bill.settled ? '取消结清' : '标记结清'}
                     </button>
-                    <button className="detail-btn-edit" onClick={() => setShowEdit(true)}>
+                    <button
+                      className="detail-btn-edit"
+                      onClick={() => {
+                        if (bill.settled) {
+                          showToast('已结清账单不可直接改价，请先点击「取消结清」')
+                          return
+                        }
+                        setShowEdit(true)
+                      }}
+                    >
                       编辑
                     </button>
-                    <button className="detail-btn-delete" onClick={handleDelete}>
+                    <button className="detail-btn-delete" onClick={handleDelete} disabled={busyAction}>
                       删除
                     </button>
                   </>
                 )}
-                {!isPayer && !bill.settled && !bill._hasMeProof && !manualPaid.has(currentUserId) && (
+                {!isPayer && !bill.settled && !hasMyProof && !manualPaid.has(currentUserId) && !isMeSettledInCycle && (
                   <>
                     <button className="detail-btn-pay" onClick={() => setShowPaySheet(true)}>
                       💳 付款
@@ -769,7 +919,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
               onClick={() => handleCopy(bannerAmount.toFixed(2), '金额')}
             >
               <span className="pay-sheet-label">金额</span>
-              <span className="pay-sheet-value pay-sheet-amount">¥{bannerAmount.toFixed(2)}</span>
+              <span className="pay-sheet-value pay-sheet-amount">{fmtMoney(bannerAmount)}</span>
               <span className="pay-sheet-copy">复制</span>
             </button>
           </div>
@@ -851,7 +1001,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                       👤 我代付 (对方应付)
                     </div>
                     <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--label)', fontVariantNumeric: 'tabular-nums' }}>
-                      ¥{fmtMoney(settlementCycleData.snapshot.user_a_paid_for_b)}
+                      {fmtMoney(settlementCycleData.snapshot.user_a_paid_for_b)}
                     </div>
                   </div>
 
@@ -860,7 +1010,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                       👤 {settlementCycleData.snapshot.user_b.name} 代付 (我应付)
                     </div>
                     <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--label)', fontVariantNumeric: 'tabular-nums' }}>
-                      ¥{fmtMoney(settlementCycleData.snapshot.user_b_paid_for_a)}
+                      {fmtMoney(settlementCycleData.snapshot.user_b_paid_for_a)}
                     </div>
                   </div>
                 </div>
@@ -913,7 +1063,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                       fontVariantNumeric: 'tabular-nums',
                     }}
                   >
-                    ¥{fmtMoney(settlementCycleData.snapshot.net_amount)}
+                    {fmtMoney(settlementCycleData.snapshot.net_amount)}
                   </div>
                 </div>
               </div>
@@ -1005,7 +1155,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                   }}
                 >
                   <img
-                    src={currentAudit.proof_image_url}
+                    src={resolveUploadUrl(currentAudit.proof_image_url)}
                     alt="周清账付款凭证"
                     style={{
                       width: '100%',
@@ -1129,7 +1279,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                             marginLeft: 8,
                           }}
                         >
-                          ¥{fmtMoney(b.total_amount)}
+                          {fmtMoney(b.total_amount)}
                         </div>
                       </div>
                     );

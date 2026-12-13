@@ -4,7 +4,6 @@ import { useAuth } from '../hooks/useAuth'
 import { copyToClipboard } from '../lib/utils'
 import {
   adminListUsers,
-  adminGenerateMagicLink,
   adminGetEmailStats,
   adminGetTokenStats,
   adminGetOpenAiConfig,
@@ -19,8 +18,19 @@ import {
   adminListSubAdmins,
   adminAddSubAdmin,
   adminRemoveSubAdmin,
+  adminGetBackups,
+  adminRunBackup,
 } from '../lib/api/admin'
-import type { AdminUser, EmailStats, TokenStat, OpenAiConfig, CodexDeviceCodeResponse, PublicUrlConfig, AdminRoleInfo } from '../lib/api/admin'
+import type {
+  AdminUser,
+  EmailStats,
+  TokenStat,
+  OpenAiConfig,
+  CodexDeviceCodeResponse,
+  PublicUrlConfig,
+  AdminRoleInfo,
+  AdminBackupsResponse,
+} from '../lib/api/admin'
 
 
 const ADMIN_EMAIL = 'robinfxa@gmail.com'
@@ -73,7 +83,9 @@ export default function AdminPage() {
   const [publicUrlMessage, setPublicUrlMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const [loadingData, setLoadingData] = useState(true)
   const [error, setError] = useState('')
-  const [impersonating, setImpersonating] = useState<string | null>(null)
+  const [backupsData, setBackupsData] = useState<AdminBackupsResponse | null>(null)
+  const [runningBackup, setRunningBackup] = useState(false)
+  const [backupMessage, setBackupMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
 
   useEffect(() => {
     if (loading) return
@@ -178,19 +190,21 @@ export default function AdminPage() {
         if (o?.model) setModelInput(o.model)
         if (o?.base_url && o.base_url !== 'https://api.openai.com/v1') setBaseUrlInput(o.base_url)
       } else {
-        const [u, s, t, o, p, subs] = await Promise.all([
+        const [u, s, t, o, p, subs, bk] = await Promise.all([
           adminListUsers(),
           adminGetEmailStats(),
           adminGetTokenStats(),
           adminGetOpenAiConfig(),
           adminGetPublicUrlConfig(),
           adminListSubAdmins(),
+          adminGetBackups().catch(() => null),
         ])
         setUsers(u)
         setEmailStats(s)
         setTokenStats(t)
         setOpenAiConfig(o)
         setSubAdmins(subs)
+        setBackupsData(bk)
         if (o?.model) setModelInput(o.model)
         if (o?.base_url && o.base_url !== 'https://api.openai.com/v1') setBaseUrlInput(o.base_url)
         setPublicUrlConfig(p)
@@ -331,16 +345,389 @@ export default function AdminPage() {
     }
   }
 
-  async function handleImpersonate(targetEmail: string) {
-    setImpersonating(targetEmail)
+  async function handleTriggerBackup() {
+    setRunningBackup(true)
+    setBackupMessage(null)
     try {
-      const link = await adminGenerateMagicLink(targetEmail)
-      window.location.href = link
-    } catch (e) {
-      setError((e as Error).message)
-      setImpersonating(null)
+      const res = await adminRunBackup()
+      const latest = await adminGetBackups()
+      setBackupsData(latest)
+      const mb = ((res.backup?.sizeBytes || 0) / (1024 * 1024)).toFixed(2)
+      setBackupMessage({
+        type: 'success',
+        text: `✅ 热备份完成：${res.backup?.filename || '新快照'} (${mb} MB)`,
+      })
+    } catch (e: any) {
+      setBackupMessage({ type: 'error', text: e?.message || '触发数据库热备失败' })
+    } finally {
+      setRunningBackup(false)
     }
   }
+
+  const renderAiConfigEditor = (showCancelButton: boolean) => (
+    <>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
+        <button
+          type="button"
+          onClick={() => { setConfigTab('codex'); setConfigMessage(null); }}
+          style={{
+            padding: '8px 16px',
+            borderRadius: 8,
+            fontSize: 13,
+            fontWeight: 600,
+            background: configTab === 'codex' ? 'var(--blue)' : 'var(--bg2)',
+            color: configTab === 'codex' ? '#fff' : 'var(--label2)',
+            border: 'none',
+            cursor: 'pointer',
+            transition: 'all 0.15s ease',
+          }}
+        >
+          📱 Codex 设备代码登录 (推荐)
+        </button>
+        <button
+          type="button"
+          onClick={() => { setConfigTab('apikey'); setConfigMessage(null); handleCancelDeviceAuth(); }}
+          style={{
+            padding: '8px 16px',
+            borderRadius: 8,
+            fontSize: 13,
+            fontWeight: 600,
+            background: configTab === 'apikey' ? 'var(--blue)' : 'var(--bg2)',
+            color: configTab === 'apikey' ? '#fff' : 'var(--label2)',
+            border: 'none',
+            cursor: 'pointer',
+            transition: 'all 0.15s ease',
+          }}
+        >
+          🔑 API Key / Token 模式
+        </button>
+      </div>
+
+      {configTab === 'codex' ? (
+        <div>
+          <div style={{
+            background: 'rgba(255, 149, 0, 0.08)',
+            border: '1px solid rgba(255, 149, 0, 0.25)',
+            borderRadius: 8,
+            padding: '12px 14px',
+            marginBottom: 16,
+            fontSize: 12,
+            lineHeight: 1.6,
+            color: 'var(--label2)',
+          }}>
+            <div style={{ fontWeight: 700, color: '#FF9500', marginBottom: 4 }}>
+              ⚠️ 为 Codex、Excel、PowerPoint 和 Word 启用设备代码登录
+            </div>
+            <div>
+              使用设备代码登录远程或无头环境中的 Codex，或通过浏览器登录 Excel、PowerPoint 和 Word 中的 ChatGPT。设备代码可能被网络钓鱼攻击者骗取，请谨慎使用。切勿与他人分享设备代码。
+            </div>
+          </div>
+
+          {!codexDevice ? (
+            <div style={{ textAlign: 'center', padding: '16px 0' }}>
+              <div style={{ fontSize: 13, color: 'var(--label2)', marginBottom: 16 }}>
+                点击下方按钮生成专属设备代码，前往 OpenAI 授权页面确认登录即可，应用独立完成鉴权与 Token 管理。
+              </div>
+              <div style={{ display: 'flex', gap: 10, justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  onClick={handleGetCodexDeviceCode}
+                  disabled={loadingDeviceCode}
+                  style={{
+                    background: 'var(--blue)',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: 8,
+                    padding: '10px 22px',
+                    fontSize: 14,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {loadingDeviceCode ? '正在生成设备代码...' : '🚀 获取设备代码并登录'}
+                </button>
+                {showCancelButton && (
+                  <button
+                    type="button"
+                    onClick={() => { setIsEditingConfig(false); setConfigMessage(null); }}
+                    style={{
+                      background: 'var(--bg4)',
+                      color: 'var(--label2)',
+                      border: 'none',
+                      borderRadius: 8,
+                      padding: '10px 16px',
+                      fontSize: 14,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    取消
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div style={{ background: 'var(--bg2)', borderRadius: 10, padding: '16px', border: '1px solid var(--border)' }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--label3)', marginBottom: 6 }}>
+                STEP 1: 复制一次性设备验证代码
+              </div>
+              <div style={{
+                fontSize: 28,
+                fontWeight: 800,
+                letterSpacing: 4,
+                fontFamily: 'monospace',
+                background: 'var(--bg3)',
+                padding: '12px 20px',
+                borderRadius: 8,
+                textAlign: 'center',
+                border: '1px solid var(--border)',
+                color: 'var(--blue)',
+                marginBottom: 12,
+              }}>
+                {codexDevice.user_code}
+              </div>
+
+              <div style={{ display: 'flex', gap: 10, marginBottom: 14 }}>
+                <button
+                  type="button"
+                  onClick={() => handleCopyUserCode(codexDevice.user_code)}
+                  style={{
+                    flex: 1,
+                    background: codeCopied ? '#30D158' : 'var(--blue)',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: 8,
+                    padding: '9px 14px',
+                    fontSize: 13,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    transition: 'all 0.2s',
+                  }}
+                >
+                  {codeCopied ? '✓ 验证码已复制到剪贴板' : '📋 复制验证代码'}
+                </button>
+                <a
+                  href={codexDevice.verification_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{
+                    flex: 1,
+                    background: 'rgba(10, 132, 255, 0.12)',
+                    color: 'var(--blue)',
+                    border: '1px solid rgba(10, 132, 255, 0.25)',
+                    borderRadius: 8,
+                    padding: '9px 14px',
+                    fontSize: 13,
+                    fontWeight: 600,
+                    textAlign: 'center',
+                    textDecoration: 'none',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  ↗ 打开 OpenAI 授权页面
+                </a>
+              </div>
+
+              <div style={{ fontSize: 12, color: 'var(--label3)', marginBottom: 14, lineHeight: 1.5 }}>
+                STEP 2: 在打开的浏览器窗口中粘贴验证码并点击「Continue」，登录并确认您的 ChatGPT 账号。
+              </div>
+
+              <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                background: 'var(--bg3)',
+                padding: '10px 14px',
+                borderRadius: 8,
+                fontSize: 12,
+                color: 'var(--label2)',
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span className="admin-rate-dot" style={{ background: '#30D158' }} />
+                  <span>正在等待您在网页端完成授权... (已轮询 {pollCount} 次)</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCancelDeviceAuth}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'var(--red)',
+                    cursor: 'pointer',
+                    fontSize: 12,
+                    fontWeight: 600,
+                  }}
+                >
+                  终止授权
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div>
+          <div style={{ marginBottom: 14 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+              <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--label2)' }}>
+                OpenAI 模型选择
+              </label>
+              <span style={{ fontSize: 11, color: 'var(--label3)' }}>需支持 Vision 多模态图像识别</span>
+            </div>
+
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+              {[
+                { id: 'gpt-5.6-luna', label: 'gpt-5.6-luna (官方推荐: 超大上下文与高速识别)' },
+                { id: 'gpt-4o-mini', label: 'gpt-4o-mini (轻量超高性价比)' },
+                { id: 'gpt-4o', label: 'gpt-4o (全能高精度)' },
+              ].map((m) => {
+                const active = modelInput.trim() === m.id
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setModelInput(m.id)}
+                    style={{
+                      padding: '4px 10px',
+                      borderRadius: 6,
+                      border: active ? '1.5px solid var(--blue)' : '1px solid var(--border)',
+                      background: active ? 'rgba(10, 132, 255, 0.12)' : 'var(--bg3)',
+                      color: active ? 'var(--blue)' : 'var(--label2)',
+                      fontSize: 11,
+                      fontWeight: active ? 600 : 500,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {m.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            <input
+              type="text"
+              value={modelInput}
+              onChange={e => setModelInput(e.target.value)}
+              placeholder="gpt-5.6-luna"
+              style={{
+                width: '100%',
+                background: 'var(--bg2)',
+                border: '1px solid var(--border)',
+                borderRadius: 8,
+                padding: '8px 12px',
+                color: 'var(--label1)',
+                fontSize: 13,
+                boxSizing: 'border-box',
+              }}
+            />
+          </div>
+
+          <div style={{ marginBottom: 14 }}>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--label2)', marginBottom: 6 }}>
+              API Base URL (可选，留空默认 https://api.openai.com/v1)
+            </label>
+            <input
+              type="text"
+              value={baseUrlInput}
+              onChange={e => setBaseUrlInput(e.target.value)}
+              placeholder="https://api.openai.com/v1 (必须为公网 HTTPS 域名)"
+              style={{
+                width: '100%',
+                background: 'var(--bg2)',
+                border: '1px solid var(--border)',
+                borderRadius: 8,
+                padding: '8px 12px',
+                color: 'var(--label1)',
+                fontSize: 12,
+                fontFamily: 'monospace',
+                boxSizing: 'border-box',
+              }}
+            />
+          </div>
+
+          <div style={{ marginBottom: 14 }}>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--label2)', marginBottom: 6 }}>
+              OAuth Session Token 或 API Key (Bearer 鉴权)
+            </label>
+            <textarea
+              rows={3}
+              value={tokenInput}
+              onChange={e => setTokenInput(e.target.value)}
+              placeholder="粘贴 ChatGPT / Codex OAuth 会话 Token (eyJ...) 或 sk-..."
+              style={{
+                width: '100%',
+                background: 'var(--bg2)',
+                border: '1px solid var(--border)',
+                borderRadius: 8,
+                padding: '8px 12px',
+                color: 'var(--label1)',
+                fontSize: 12,
+                fontFamily: 'monospace',
+                resize: 'none',
+                boxSizing: 'border-box',
+              }}
+            />
+          </div>
+
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button
+              type="button"
+              onClick={handleSaveConfig}
+              disabled={savingConfig}
+              style={{
+                background: 'var(--blue)',
+                color: '#fff',
+                border: 'none',
+                borderRadius: 8,
+                padding: '9px 16px',
+                fontSize: 13,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              {savingConfig ? '保存中...' : '💾 保存配置'}
+            </button>
+            <button
+              type="button"
+              onClick={handleTestConfig}
+              disabled={testingConfig}
+              style={{
+                background: 'rgba(10, 132, 255, 0.12)',
+                color: 'var(--blue)',
+                border: 'none',
+                borderRadius: 8,
+                padding: '9px 16px',
+                fontSize: 13,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              {testingConfig ? '测试中...' : '⚡ 测试连接'}
+            </button>
+            {showCancelButton && (
+              <button
+                type="button"
+                onClick={() => { setIsEditingConfig(false); setConfigMessage(null); }}
+                style={{
+                  background: 'var(--bg4)',
+                  color: 'var(--label2)',
+                  border: 'none',
+                  borderRadius: 8,
+                  padding: '9px 16px',
+                  fontSize: 13,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                取消
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  )
 
   if (loading || (!user && !loading)) return null
 
@@ -414,364 +801,7 @@ export default function AdminPage() {
 
             {isEditingConfig ? (
               <div style={{ background: 'var(--bg3)', borderRadius: 12, padding: '16px' }}>
-                {/* Mode Selector Tabs */}
-                <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-                  <button
-                    type="button"
-                    onClick={() => { setConfigTab('codex'); setConfigMessage(null); }}
-                    style={{
-                      padding: '8px 16px',
-                      borderRadius: 8,
-                      fontSize: 13,
-                      fontWeight: 600,
-                      background: configTab === 'codex' ? 'var(--blue)' : 'var(--bg2)',
-                      color: configTab === 'codex' ? '#fff' : 'var(--label2)',
-                      border: 'none',
-                      cursor: 'pointer',
-                      transition: 'all 0.15s ease',
-                    }}
-                  >
-                    📱 Codex 设备代码登录 (推荐)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => { setConfigTab('apikey'); setConfigMessage(null); handleCancelDeviceAuth(); }}
-                    style={{
-                      padding: '8px 16px',
-                      borderRadius: 8,
-                      fontSize: 13,
-                      fontWeight: 600,
-                      background: configTab === 'apikey' ? 'var(--blue)' : 'var(--bg2)',
-                      color: configTab === 'apikey' ? '#fff' : 'var(--label2)',
-                      border: 'none',
-                      cursor: 'pointer',
-                      transition: 'all 0.15s ease',
-                    }}
-                  >
-                    🔑 API Key / Token 模式
-                  </button>
-                </div>
-
-                {configTab === 'codex' ? (
-                  <div>
-                    {/* Official Quoted Phishing Warning */}
-                    <div style={{
-                      background: 'rgba(255, 149, 0, 0.08)',
-                      border: '1px solid rgba(255, 149, 0, 0.25)',
-                      borderRadius: 8,
-                      padding: '12px 14px',
-                      marginBottom: 16,
-                      fontSize: 12,
-                      lineHeight: 1.6,
-                      color: 'var(--label2)',
-                    }}>
-                      <div style={{ fontWeight: 700, color: '#FF9500', marginBottom: 4 }}>
-                        ⚠️ 为 Codex、Excel、PowerPoint 和 Word 启用设备代码登录
-                      </div>
-                      <div>
-                        使用设备代码登录远程或无头环境中的 Codex，或通过浏览器登录 Excel、PowerPoint 和 Word 中的 ChatGPT。设备代码可能被网络钓鱼攻击者骗取，请谨慎使用。切勿与他人分享设备代码。
-                      </div>
-                    </div>
-
-                    {!codexDevice ? (
-                      <div style={{ textAlign: 'center', padding: '16px 0' }}>
-                        <div style={{ fontSize: 13, color: 'var(--label2)', marginBottom: 16 }}>
-                          点击下方按钮生成专属设备代码，前往 OpenAI 授权页面确认登录即可，应用独立完成鉴权与 Token 管理。
-                        </div>
-                        <div style={{ display: 'flex', gap: 10, justifyContent: 'center' }}>
-                          <button
-                            type="button"
-                            onClick={handleGetCodexDeviceCode}
-                            disabled={loadingDeviceCode}
-                            style={{
-                              background: 'var(--blue)',
-                              color: '#fff',
-                              border: 'none',
-                              borderRadius: 8,
-                              padding: '10px 22px',
-                              fontSize: 14,
-                              fontWeight: 600,
-                              cursor: 'pointer',
-                            }}
-                          >
-                            {loadingDeviceCode ? '正在生成设备代码...' : '🚀 获取设备代码并登录'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => { setIsEditingConfig(false); setConfigMessage(null); }}
-                            style={{
-                              background: 'var(--bg4)',
-                              color: 'var(--label2)',
-                              border: 'none',
-                              borderRadius: 8,
-                              padding: '10px 16px',
-                              fontSize: 14,
-                              fontWeight: 600,
-                              cursor: 'pointer',
-                            }}
-                          >
-                            取消
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div style={{ background: 'var(--bg2)', borderRadius: 10, padding: '16px', border: '1px solid var(--border)' }}>
-                        <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--label3)', marginBottom: 6 }}>
-                          STEP 1: 复制一次性设备验证代码
-                        </div>
-                        <div style={{
-                          fontSize: 28,
-                          fontWeight: 800,
-                          letterSpacing: 4,
-                          fontFamily: 'monospace',
-                          background: 'var(--bg3)',
-                          padding: '12px 20px',
-                          borderRadius: 8,
-                          textAlign: 'center',
-                          border: '1px solid var(--border)',
-                          color: 'var(--blue)',
-                          marginBottom: 12,
-                        }}>
-                          {codexDevice.user_code}
-                        </div>
-
-                        <div style={{ display: 'flex', gap: 10, marginBottom: 14 }}>
-                          <button
-                            type="button"
-                            onClick={() => handleCopyUserCode(codexDevice.user_code)}
-                            style={{
-                              flex: 1,
-                              background: codeCopied ? '#30D158' : 'var(--blue)',
-                              color: '#fff',
-                              border: 'none',
-                              borderRadius: 8,
-                              padding: '9px 14px',
-                              fontSize: 13,
-                              fontWeight: 600,
-                              cursor: 'pointer',
-                              transition: 'all 0.2s',
-                            }}
-                          >
-                            {codeCopied ? '✓ 验证码已复制到剪贴板' : '📋 复制验证代码'}
-                          </button>
-                          <a
-                            href={codexDevice.verification_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            style={{
-                              flex: 1,
-                              background: 'rgba(10, 132, 255, 0.12)',
-                              color: 'var(--blue)',
-                              border: '1px solid rgba(10, 132, 255, 0.25)',
-                              borderRadius: 8,
-                              padding: '9px 14px',
-                              fontSize: 13,
-                              fontWeight: 600,
-                              textAlign: 'center',
-                              textDecoration: 'none',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                          >
-                            ↗ 打开 OpenAI 授权页面
-                          </a>
-                        </div>
-
-                        <div style={{ fontSize: 12, color: 'var(--label3)', marginBottom: 14, lineHeight: 1.5 }}>
-                          STEP 2: 在打开的浏览器窗口中粘贴验证码并点击「Continue」，登录并确认您的 ChatGPT 账号。
-                        </div>
-
-                        {/* Polling Indicator */}
-                        <div style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          background: 'var(--bg3)',
-                          padding: '10px 14px',
-                          borderRadius: 8,
-                          fontSize: 12,
-                          color: 'var(--label2)',
-                        }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <span className="admin-rate-dot" style={{ background: '#30D158' }} />
-                            <span>正在等待您在网页端完成授权... (已轮询 {pollCount} 次)</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={handleCancelDeviceAuth}
-                            style={{
-                              background: 'transparent',
-                              border: 'none',
-                              color: 'var(--red)',
-                              cursor: 'pointer',
-                              fontSize: 12,
-                              fontWeight: 600,
-                            }}
-                          >
-                            终止授权
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div>
-                    {/* Model Selector & Quick Presets */}
-                    <div style={{ marginBottom: 14 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                        <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--label2)' }}>
-                          OpenAI 模型选择
-                        </label>
-                        <span style={{ fontSize: 11, color: 'var(--label3)' }}>需支持 Vision 多模态图像识别</span>
-                      </div>
-                      
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-                        {[
-                          { id: 'gpt-5.6-luna', label: 'gpt-5.6-luna (官方推荐: 超大上下文与高速识别)' },
-                          { id: 'gpt-4o-mini', label: 'gpt-4o-mini (轻量超高性价比)' },
-                          { id: 'gpt-4o', label: 'gpt-4o (全能高精度)' },
-                        ].map((m) => {
-                          const active = modelInput.trim() === m.id
-                          return (
-                            <button
-                              key={m.id}
-                              type="button"
-                              onClick={() => setModelInput(m.id)}
-                              style={{
-                                padding: '4px 10px',
-                                borderRadius: 6,
-                                border: active ? '1.5px solid var(--blue)' : '1px solid var(--border)',
-                                background: active ? 'rgba(10, 132, 255, 0.12)' : 'var(--bg3)',
-                                color: active ? 'var(--blue)' : 'var(--label2)',
-                                fontSize: 11,
-                                fontWeight: active ? 600 : 500,
-                                cursor: 'pointer',
-                              }}
-                            >
-                              {m.label}
-                            </button>
-                          )
-                        })}
-                      </div>
-
-                      <input
-                        type="text"
-                        value={modelInput}
-                        onChange={e => setModelInput(e.target.value)}
-                        placeholder="gpt-5.6-luna"
-                        style={{
-                          width: '100%',
-                          background: 'var(--bg2)',
-                          border: '1px solid var(--border)',
-                          borderRadius: 8,
-                          padding: '8px 12px',
-                          color: 'var(--label1)',
-                          fontSize: 13,
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-
-                    {/* Custom Base URL (Optional) */}
-                    <div style={{ marginBottom: 14 }}>
-                      <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--label2)', marginBottom: 6 }}>
-                        API Base URL (可选，留空默认 https://api.openai.com/v1)
-                      </label>
-                      <input
-                        type="text"
-                        value={baseUrlInput}
-                        onChange={e => setBaseUrlInput(e.target.value)}
-                        placeholder="https://api.openai.com/v1 (支持中继网关 / Azure / OpenRouter)"
-                        style={{
-                          width: '100%',
-                          background: 'var(--bg2)',
-                          border: '1px solid var(--border)',
-                          borderRadius: 8,
-                          padding: '8px 12px',
-                          color: 'var(--label1)',
-                          fontSize: 12,
-                          fontFamily: 'monospace',
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-
-                    <div style={{ marginBottom: 14 }}>
-                      <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--label2)', marginBottom: 6 }}>
-                        OAuth Session Token 或 API Key (Bearer 鉴权)
-                      </label>
-                      <textarea
-                        rows={3}
-                        value={tokenInput}
-                        onChange={e => setTokenInput(e.target.value)}
-                        placeholder="粘贴 ChatGPT / Codex OAuth 会话 Token (eyJ...) 或 sk-..."
-                        style={{
-                          width: '100%',
-                          background: 'var(--bg2)',
-                          border: '1px solid var(--border)',
-                          borderRadius: 8,
-                          padding: '8px 12px',
-                          color: 'var(--label1)',
-                          fontSize: 12,
-                          fontFamily: 'monospace',
-                          resize: 'none',
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-
-                    <div style={{ display: 'flex', gap: 10 }}>
-                      <button
-                        onClick={handleSaveConfig}
-                        disabled={savingConfig}
-                        style={{
-                          background: 'var(--blue)',
-                          color: '#fff',
-                          border: 'none',
-                          borderRadius: 8,
-                          padding: '9px 16px',
-                          fontSize: 13,
-                          fontWeight: 600,
-                          cursor: 'pointer',
-                        }}
-                      >
-                        {savingConfig ? '保存中...' : '💾 保存配置'}
-                      </button>
-                      <button
-                        onClick={handleTestConfig}
-                        disabled={testingConfig}
-                        style={{
-                          background: 'rgba(10, 132, 255, 0.12)',
-                          color: 'var(--blue)',
-                          border: 'none',
-                          borderRadius: 8,
-                          padding: '9px 16px',
-                          fontSize: 13,
-                          fontWeight: 600,
-                          cursor: 'pointer',
-                        }}
-                      >
-                        {testingConfig ? '测试中...' : '⚡ 测试连接'}
-                      </button>
-                      <button
-                        onClick={() => { setIsEditingConfig(false); setConfigMessage(null); }}
-                        style={{
-                          background: 'var(--bg4)',
-                          color: 'var(--label2)',
-                          border: 'none',
-                          borderRadius: 8,
-                          padding: '9px 16px',
-                          fontSize: 13,
-                          fontWeight: 600,
-                          cursor: 'pointer',
-                        }}
-                      >
-                        取消
-                      </button>
-                    </div>
-                  </div>
-                )}
+                {renderAiConfigEditor(true)}
               </div>
             ) : openAiConfig?.configured ? (
               <div style={{ background: 'var(--bg3)', borderRadius: 12, padding: '16px' }}>
@@ -881,332 +911,7 @@ export default function AdminPage() {
                 <div style={{ fontSize: 14, color: 'var(--label2)', marginBottom: 14, textAlign: 'center' }}>
                   ⚠️ 当前系统未配置全局 OpenAI API 凭证，用户扫描小票与智能仲裁将无法调用。
                 </div>
-
-                {/* Mode Selector Tabs — directly visible, no edit-mode gate */}
-                <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-                  <button
-                    type="button"
-                    onClick={() => { setConfigTab('codex'); setConfigMessage(null); }}
-                    style={{
-                      padding: '8px 16px',
-                      borderRadius: 8,
-                      fontSize: 13,
-                      fontWeight: 600,
-                      background: configTab === 'codex' ? 'var(--blue)' : 'var(--bg2)',
-                      color: configTab === 'codex' ? '#fff' : 'var(--label2)',
-                      border: 'none',
-                      cursor: 'pointer',
-                      transition: 'all 0.15s ease',
-                    }}
-                  >
-                    📱 Codex 设备代码登录 (推荐)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => { setConfigTab('apikey'); setConfigMessage(null); handleCancelDeviceAuth(); }}
-                    style={{
-                      padding: '8px 16px',
-                      borderRadius: 8,
-                      fontSize: 13,
-                      fontWeight: 600,
-                      background: configTab === 'apikey' ? 'var(--blue)' : 'var(--bg2)',
-                      color: configTab === 'apikey' ? '#fff' : 'var(--label2)',
-                      border: 'none',
-                      cursor: 'pointer',
-                      transition: 'all 0.15s ease',
-                    }}
-                  >
-                    🔑 API Key / Token 模式
-                  </button>
-                </div>
-
-                {configTab === 'codex' ? (
-                  <div>
-                    {/* Official Quoted Phishing Warning */}
-                    <div style={{
-                      background: 'rgba(255, 149, 0, 0.08)',
-                      border: '1px solid rgba(255, 149, 0, 0.25)',
-                      borderRadius: 8,
-                      padding: '12px 14px',
-                      marginBottom: 16,
-                      fontSize: 12,
-                      lineHeight: 1.6,
-                      color: 'var(--label2)',
-                    }}>
-                      <div style={{ fontWeight: 700, color: '#FF9500', marginBottom: 4 }}>
-                        ⚠️ 为 Codex、Excel、PowerPoint 和 Word 启用设备代码登录
-                      </div>
-                      <div>
-                        使用设备代码登录远程或无头环境中的 Codex，或通过浏览器登录 Excel、PowerPoint 和 Word 中的 ChatGPT。设备代码可能被网络钓鱼攻击者骗取，请谨慎使用。切勿与他人分享设备代码。
-                      </div>
-                    </div>
-
-                    {!codexDevice ? (
-                      <div style={{ textAlign: 'center', padding: '16px 0' }}>
-                        <div style={{ fontSize: 13, color: 'var(--label2)', marginBottom: 16 }}>
-                          点击下方按钮生成专属设备代码，前往 OpenAI 授权页面确认登录即可，应用独立完成鉴权与 Token 管理。
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleGetCodexDeviceCode}
-                          disabled={loadingDeviceCode}
-                          style={{
-                            background: 'var(--blue)',
-                            color: '#fff',
-                            border: 'none',
-                            borderRadius: 8,
-                            padding: '10px 22px',
-                            fontSize: 14,
-                            fontWeight: 600,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          {loadingDeviceCode ? '正在生成设备代码...' : '🚀 获取设备代码并登录'}
-                        </button>
-                      </div>
-                    ) : (
-                      <div style={{ background: 'var(--bg2)', borderRadius: 10, padding: '16px', border: '1px solid var(--border)' }}>
-                        <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--label3)', marginBottom: 6 }}>
-                          STEP 1: 复制一次性设备验证代码
-                        </div>
-                        <div style={{
-                          fontSize: 28,
-                          fontWeight: 800,
-                          letterSpacing: 4,
-                          fontFamily: 'monospace',
-                          background: 'var(--bg3)',
-                          padding: '12px 20px',
-                          borderRadius: 8,
-                          textAlign: 'center',
-                          border: '1px solid var(--border)',
-                          color: 'var(--blue)',
-                          marginBottom: 12,
-                        }}>
-                          {codexDevice.user_code}
-                        </div>
-
-                        <div style={{ display: 'flex', gap: 10, marginBottom: 14 }}>
-                          <button
-                            type="button"
-                            onClick={() => handleCopyUserCode(codexDevice.user_code)}
-                            style={{
-                              flex: 1,
-                              background: codeCopied ? '#30D158' : 'var(--blue)',
-                              color: '#fff',
-                              border: 'none',
-                              borderRadius: 8,
-                              padding: '9px 14px',
-                              fontSize: 13,
-                              fontWeight: 600,
-                              cursor: 'pointer',
-                              transition: 'all 0.2s',
-                            }}
-                          >
-                            {codeCopied ? '✓ 验证码已复制到剪贴板' : '📋 复制验证代码'}
-                          </button>
-                          <a
-                            href={codexDevice.verification_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            style={{
-                              flex: 1,
-                              background: 'rgba(10, 132, 255, 0.12)',
-                              color: 'var(--blue)',
-                              border: '1px solid rgba(10, 132, 255, 0.25)',
-                              borderRadius: 8,
-                              padding: '9px 14px',
-                              fontSize: 13,
-                              fontWeight: 600,
-                              textAlign: 'center',
-                              textDecoration: 'none',
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                          >
-                            ↗ 打开 OpenAI 授权页面
-                          </a>
-                        </div>
-
-                        <div style={{ fontSize: 12, color: 'var(--label3)', marginBottom: 14, lineHeight: 1.5 }}>
-                          STEP 2: 在打开的浏览器窗口中粘贴验证码并点击「Continue」，登录并确认您的 ChatGPT 账号。
-                        </div>
-
-                        {/* Polling Indicator */}
-                        <div style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          background: 'var(--bg3)',
-                          padding: '10px 14px',
-                          borderRadius: 8,
-                          fontSize: 12,
-                          color: 'var(--label2)',
-                        }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <span className="admin-rate-dot" style={{ background: '#30D158' }} />
-                            <span>正在等待您在网页端完成授权... (已轮询 {pollCount} 次)</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={handleCancelDeviceAuth}
-                            style={{
-                              background: 'transparent',
-                              border: 'none',
-                              color: 'var(--red)',
-                              cursor: 'pointer',
-                              fontSize: 12,
-                              fontWeight: 600,
-                            }}
-                          >
-                            终止授权
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div>
-                    {/* Model Selector & Quick Presets */}
-                    <div style={{ marginBottom: 14 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                        <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--label2)' }}>
-                          OpenAI 模型选择
-                        </label>
-                        <span style={{ fontSize: 11, color: 'var(--label3)' }}>需支持 Vision 多模态图像识别</span>
-                      </div>
-                      
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-                        {[
-                          { id: 'gpt-5.6-luna', label: 'gpt-5.6-luna (官方推荐: 超大上下文与高速识别)' },
-                          { id: 'gpt-4o-mini', label: 'gpt-4o-mini (轻量超高性价比)' },
-                          { id: 'gpt-4o', label: 'gpt-4o (全能高精度)' },
-                        ].map((m) => {
-                          const active = modelInput.trim() === m.id
-                          return (
-                            <button
-                              key={m.id}
-                              type="button"
-                              onClick={() => setModelInput(m.id)}
-                              style={{
-                                padding: '4px 10px',
-                                borderRadius: 6,
-                                border: active ? '1.5px solid var(--blue)' : '1px solid var(--border)',
-                                background: active ? 'rgba(10, 132, 255, 0.12)' : 'var(--bg3)',
-                                color: active ? 'var(--blue)' : 'var(--label2)',
-                                fontSize: 11,
-                                fontWeight: active ? 600 : 500,
-                                cursor: 'pointer',
-                              }}
-                            >
-                              {m.label}
-                            </button>
-                          )
-                        })}
-                      </div>
-
-                      <input
-                        type="text"
-                        value={modelInput}
-                        onChange={e => setModelInput(e.target.value)}
-                        placeholder="gpt-5.6-luna"
-                        style={{
-                          width: '100%',
-                          background: 'var(--bg2)',
-                          border: '1px solid var(--border)',
-                          borderRadius: 8,
-                          padding: '8px 12px',
-                          color: 'var(--label1)',
-                          fontSize: 13,
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-
-                    {/* Custom Base URL (Optional) */}
-                    <div style={{ marginBottom: 14 }}>
-                      <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--label2)', marginBottom: 6 }}>
-                        API Base URL (可选，留空默认 https://api.openai.com/v1)
-                      </label>
-                      <input
-                        type="text"
-                        value={baseUrlInput}
-                        onChange={e => setBaseUrlInput(e.target.value)}
-                        placeholder="https://api.openai.com/v1 (支持中继网关 / Azure / OpenRouter)"
-                        style={{
-                          width: '100%',
-                          background: 'var(--bg2)',
-                          border: '1px solid var(--border)',
-                          borderRadius: 8,
-                          padding: '8px 12px',
-                          color: 'var(--label1)',
-                          fontSize: 12,
-                          fontFamily: 'monospace',
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-
-                    <div style={{ marginBottom: 14 }}>
-                      <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--label2)', marginBottom: 6 }}>
-                        OAuth Session Token 或 API Key (Bearer 鉴权)
-                      </label>
-                      <textarea
-                        rows={3}
-                        value={tokenInput}
-                        onChange={e => setTokenInput(e.target.value)}
-                        placeholder="粘贴 ChatGPT / Codex OAuth 会话 Token (eyJ...) 或 sk-..."
-                        style={{
-                          width: '100%',
-                          background: 'var(--bg2)',
-                          border: '1px solid var(--border)',
-                          borderRadius: 8,
-                          padding: '8px 12px',
-                          color: 'var(--label1)',
-                          fontSize: 12,
-                          fontFamily: 'monospace',
-                          resize: 'none',
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-
-                    <div style={{ display: 'flex', gap: 10 }}>
-                      <button
-                        onClick={handleSaveConfig}
-                        disabled={savingConfig}
-                        style={{
-                          background: 'var(--blue)',
-                          color: '#fff',
-                          border: 'none',
-                          borderRadius: 8,
-                          padding: '9px 16px',
-                          fontSize: 13,
-                          fontWeight: 600,
-                          cursor: 'pointer',
-                        }}
-                      >
-                        {savingConfig ? '保存中...' : '💾 保存配置'}
-                      </button>
-                      <button
-                        onClick={handleTestConfig}
-                        disabled={testingConfig}
-                        style={{
-                          background: 'rgba(10, 132, 255, 0.12)',
-                          color: 'var(--blue)',
-                          border: 'none',
-                          borderRadius: 8,
-                          padding: '9px 16px',
-                          fontSize: 13,
-                          fontWeight: 600,
-                          cursor: 'pointer',
-                        }}
-                      >
-                        {testingConfig ? '测试中...' : '⚡ 测试连接'}
-                      </button>
-                    </div>
-                  </div>
-                )}
+                {renderAiConfigEditor(false)}
               </div>
             )}
           </section>
@@ -1371,6 +1076,107 @@ export default function AdminPage() {
           {/* ── Super Admin Only Sections ── */}
           {adminRoleInfo?.is_super_admin && (
             <>
+              {/* Automated Database Backups Management */}
+              <section className="admin-section">
+                <div className="admin-section-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span>💾 数据库自动热备份管理 (DuckDB + 上传凭证)</span>
+                  <button
+                    type="button"
+                    onClick={handleTriggerBackup}
+                    disabled={runningBackup}
+                    style={{
+                      background: 'var(--blue)',
+                      color: '#fff',
+                      border: 'none',
+                      borderRadius: 8,
+                      padding: '6px 12px',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: runningBackup ? 'not-allowed' : 'pointer',
+                      opacity: runningBackup ? 0.65 : 1,
+                    }}
+                  >
+                    {runningBackup ? '热备进行中...' : '⚡ 立即执行热备'}
+                  </button>
+                </div>
+
+                <div style={{ fontSize: 13, color: 'var(--label3)', marginBottom: 12, lineHeight: 1.5 }}>
+                  每日定时执行无锁在线一致性数据库快照并同步打包上传文件目录，超期快照自动滚动清理。
+                </div>
+
+                {backupMessage && (
+                  <div style={{
+                    padding: '10px 14px',
+                    borderRadius: 8,
+                    marginBottom: 12,
+                    fontSize: 13,
+                    background: backupMessage.type === 'success' ? 'rgba(48, 209, 88, 0.12)' : 'rgba(255, 59, 48, 0.12)',
+                    color: backupMessage.type === 'success' ? '#30D158' : '#FF453A',
+                    border: `1px solid ${backupMessage.type === 'success' ? 'rgba(48, 209, 88, 0.3)' : 'rgba(255, 59, 48, 0.3)'}`,
+                  }}>
+                    {backupMessage.text}
+                  </div>
+                )}
+
+                {backupsData ? (
+                  <div style={{ background: 'var(--bg3)', borderRadius: 12, padding: '14px 16px' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10, marginBottom: 12 }}>
+                      <div>
+                        <div style={{ fontSize: 11, color: 'var(--label3)' }}>自动备份时间</div>
+                        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--label1)', marginTop: 2 }}>
+                          每日 {String(backupsData.config.schedule_hour).padStart(2, '0')}:00 ({backupsData.config.timezone})
+                        </div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 11, color: 'var(--label3)' }}>保留策略</div>
+                        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--label1)', marginTop: 2 }}>
+                          最近 {backupsData.config.retention_days} 天 ({backupsData.backups.length} 份)
+                        </div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 11, color: 'var(--label3)' }}>备份目录</div>
+                        <div style={{ fontSize: 11, fontFamily: 'monospace', color: 'var(--label2)', marginTop: 2, wordBreak: 'break-all' }}>
+                          {backupsData.config.backup_dir}
+                        </div>
+                      </div>
+                    </div>
+
+                    {backupsData.backups.length === 0 ? (
+                      <div style={{ fontSize: 12, color: 'var(--label3)', textAlign: 'center', padding: '10px 0' }}>
+                        暂无历史快照，可点击右上角「立即执行热备」生成首份快照
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 210, overflowY: 'auto' }}>
+                        {backupsData.backups.slice(0, 10).map((b) => (
+                          <div
+                            key={b.filename}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '8px 10px',
+                              borderRadius: 8,
+                              background: 'var(--bg2)',
+                              fontSize: 12,
+                              gap: 8,
+                            }}
+                          >
+                            <span style={{ fontFamily: 'monospace', color: 'var(--label1)', fontWeight: 600, wordBreak: 'break-all' }}>
+                              📦 {b.filename}
+                            </span>
+                            <span style={{ color: 'var(--label3)', flexShrink: 0 }}>
+                              {(b.sizeBytes / (1024 * 1024)).toFixed(2)} MB{b.hasSha256 ? ' · ✓SHA256' : ''} · {fmtDate(b.createdAt)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="admin-empty">未读取到备份配置</div>
+                )}
+              </section>
+
               {/* Public API Base URL Configuration */}
               <section className="admin-section">
                 <div className="admin-section-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -1605,15 +1411,6 @@ export default function AdminPage() {
                       {u.last_sign_in_at && ` · 最近登录 ${fmtDate(u.last_sign_in_at)}`}
                     </div>
                   </div>
-                  {u.email !== ADMIN_EMAIL && (
-                    <button
-                      className="admin-impersonate-btn"
-                      disabled={impersonating === u.email}
-                      onClick={() => handleImpersonate(u.email!)}
-                    >
-                      {impersonating === u.email ? '跳转中...' : '切换登录'}
-                    </button>
-                  )}
                 </div>
               ))}
             </section>

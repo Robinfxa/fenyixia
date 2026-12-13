@@ -8,6 +8,7 @@ import { createGroup } from '../../lib/api/groups'
 import { createTag } from '../../lib/api/tags'
 import { mutateGroups } from '../../hooks/useGroups'
 import { mutateTags } from '../../hooks/useTags'
+import { useToast } from '../../contexts/ToastContext'
 import type { FriendWithAlias } from '../../lib/api/friends'
 
 interface MemberPickerProps {
@@ -33,6 +34,7 @@ export default function MemberPickerSheet({
     className,
     scrollMaxHeight,
 }: MemberPickerProps) {
+    const { showToast } = useToast()
     const selected = useMemo(() => new Set(selectedIds), [selectedIds])
     const [search, setSearch] = useState('')
     const [tagMembers, setTagMembers] = useState<Record<string, Member[]>>({})
@@ -137,7 +139,9 @@ export default function MemberPickerSheet({
             setNewGroupName('')
             setNewGroupEmoji('👥')
             if (g.members) toggleGroup(g)
-        } catch { /* ignore */ }
+        } catch (err: any) {
+            showToast(err?.message || '创建群组失败')
+        }
     }
 
     const handleCreateTag = async () => {
@@ -148,7 +152,9 @@ export default function MemberPickerSheet({
             setShowNewTag(false)
             setNewTagName('')
             setNewTagColor('#0A84FF')
-        } catch { /* ignore */ }
+        } catch (err: any) {
+            showToast(err?.message || '创建标签失败')
+        }
     }
 
     return (
@@ -190,45 +196,43 @@ export default function MemberPickerSheet({
             {/* ── Scroll area ── */}
             <div className="mp2-scroll" style={scrollMaxHeight ? { maxHeight: scrollMaxHeight } : undefined}>
                 {/* Groups */}
-                {groups.length > 0 && (
-                    <div className="mp2-section">
-                        <div className="mp2-sec-label">群组</div>
-                        <div className="mp2-horiz">
-                            {groups.map(g => (
-                                <motion.button
-                                    key={g.id}
-                                    className={`mp2-group-card${isGroupActive(g) ? ' active' : ''}`}
-                                    drag="y"
-                                    dragConstraints={{ top: -400, bottom: 0 }}
-                                    dragElastic={{ top: 0.55, bottom: 0 }}
-                                    dragSnapToOrigin
-                                    dragMomentum={false}
-                                    onDragEnd={(_, info) => {
-                                        if (info.offset.y < -80) toggleGroup(g)
-                                    }}
-                                    onClick={() => toggleGroup(g)}
-                                    whileTap={{ scale: 0.9 }}
-                                    whileDrag={{ scale: 1.08, zIndex: 60, boxShadow: '0 12px 28px rgba(0,0,0,0.38)' }}
-                                >
-                                    <span className="mp2-g-emoji">{g.emoji}</span>
-                                    <span className="mp2-g-name">{g.name}</span>
-                                    <div className="mp2-g-av-row">
-                                        {g.members.slice(0, 4).map(m => (
-                                            <span key={m.id} className={`mp2-mini-av${selected.has(m.id) ? ' sel' : ''}`}>{m.emoji}</span>
-                                        ))}
-                                        {g.members.length > 4 && (
-                                            <span className="mp2-mini-more">+{g.members.length - 4}</span>
-                                        )}
-                                    </div>
-                                </motion.button>
-                            ))}
-                            <button className="mp2-add-card" onClick={() => setShowNewGroup(true)}>
-                                <span className="mp2-add-plus">＋</span>
-                                <span className="mp2-add-label">群组</span>
-                            </button>
-                        </div>
+                <div className="mp2-section">
+                    <div className="mp2-sec-label">群组</div>
+                    <div className="mp2-horiz">
+                        {groups.map(g => (
+                            <motion.button
+                                key={g.id}
+                                className={`mp2-group-card${isGroupActive(g) ? ' active' : ''}`}
+                                drag="y"
+                                dragConstraints={{ top: -400, bottom: 0 }}
+                                dragElastic={{ top: 0.55, bottom: 0 }}
+                                dragSnapToOrigin
+                                dragMomentum={false}
+                                onDragEnd={(_, info) => {
+                                    if (info.offset.y < -80) toggleGroup(g)
+                                }}
+                                onClick={() => toggleGroup(g)}
+                                whileTap={{ scale: 0.9 }}
+                                whileDrag={{ scale: 1.08, zIndex: 60, boxShadow: '0 12px 28px rgba(0,0,0,0.38)' }}
+                            >
+                                <span className="mp2-g-emoji">{g.emoji}</span>
+                                <span className="mp2-g-name">{g.name}</span>
+                                <div className="mp2-g-av-row">
+                                    {g.members.slice(0, 4).map(m => (
+                                        <span key={m.id} className={`mp2-mini-av${selected.has(m.id) ? ' sel' : ''}`}>{m.emoji}</span>
+                                    ))}
+                                    {g.members.length > 4 && (
+                                        <span className="mp2-mini-more">+{g.members.length - 4}</span>
+                                    )}
+                                </div>
+                            </motion.button>
+                        ))}
+                        <button type="button" className="mp2-add-card" onClick={() => setShowNewGroup(true)}>
+                            <span className="mp2-add-plus">＋</span>
+                            <span className="mp2-add-label">群组</span>
+                        </button>
                     </div>
-                )}
+                </div>
 
                 {/* Tags */}
                 {(tags.length > 0 || true) && (

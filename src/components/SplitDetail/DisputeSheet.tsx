@@ -1,8 +1,8 @@
 import { useState, useCallback } from 'react'
-import type { Bill, Member, DisputeSuggestedItem } from '../../lib/types'
-import { scanReceipt, buildDisputePrompt } from '../../lib/api/scan'
-import type { DisputeSuggestionResult, DisputeItemInput } from '../../lib/api/scan'
+import type { Bill, DisputeSuggestedItem } from '../../lib/types'
+import { arbitrateDisputeByAI } from '../../lib/api/scan'
 import { createDispute } from '../../lib/api/disputes'
+import { fmtMoney } from '../../lib/utils'
 import BottomSheet from '../shared/BottomSheet'
 
 interface DisputeSheetProps {
@@ -21,59 +21,25 @@ export default function DisputeSheet({ bill, currentUserId, onClose, onSubmitted
   const [explanation, setExplanation] = useState('')
   const [suggestedItems, setSuggestedItems] = useState<DisputeSuggestedItem[]>([])
 
-  // Build a name→id map from bill members
-  const memberByName = new Map<string, Member>()
-  const memberById = new Map<string, Member>()
-  bill.members.forEach(m => {
-    memberByName.set(m.name, m)
-    memberById.set(m.id, m)
-  })
-
-  const currentUser = memberById.get(currentUserId)
-  const challengerName = currentUser?.name || '我'
-
   const handleSubmitReason = useCallback(async () => {
     if (!reason.trim()) return
     setStep('loading')
     setError('')
 
     try {
-      // Build items input for prompt
-      const itemsInput: DisputeItemInput[] = bill.items.map(item => ({
-        name: item.name,
-        price: item.price,
-        qty: item.qty,
-        member_names: item.members.map(m => m.name),
-      }))
-      const allMemberNames = bill.members.map(m => m.name)
-
-      const prompt = buildDisputePrompt(itemsInput, allMemberNames, challengerName, reason.trim())
-      const { result } = await scanReceipt([], prompt)
-      const suggestion = result as unknown as DisputeSuggestionResult
-
-      if (!suggestion.items || !Array.isArray(suggestion.items)) {
+      const { suggested_items, reason_analysis } = await arbitrateDisputeByAI(bill.id, reason.trim())
+      if (!suggested_items || !Array.isArray(suggested_items) || suggested_items.length === 0) {
         throw new Error('AI 返回格式异常')
       }
 
-      setExplanation(suggestion.explanation || '')
-
-      // Convert member_names back to member_ids
-      const converted: DisputeSuggestedItem[] = suggestion.items.map(item => ({
-        name: item.name,
-        price: item.price,
-        qty: item.qty,
-        member_ids: item.member_names
-          .map(name => memberByName.get(name)?.id)
-          .filter((id): id is string => !!id),
-      }))
-
-      setSuggestedItems(converted)
+      setExplanation(reason_analysis || '')
+      setSuggestedItems(suggested_items)
       setStep('review')
     } catch (err) {
       setError((err as Error).message)
       setStep('reason')
     }
-  }, [reason, bill, challengerName, memberByName])
+  }, [reason, bill.id])
 
   const toggleMember = (itemIdx: number, memberId: string) => {
     setSuggestedItems(prev => {
@@ -161,16 +127,15 @@ export default function DisputeSheet({ bill, currentUserId, onClose, onSubmitted
                     <div key={idx} className="dispute-item">
                       <div className="dispute-item-header">
                         <span className="dispute-item-name">{item.name}</span>
-                        <span className="dispute-item-price">CA${(item.price * item.qty).toFixed(2)}</span>
+                        <span className="dispute-item-price">{fmtMoney(item.price * item.qty)}</span>
                       </div>
                       <div className="dispute-item-members">
                         {bill.members.map(m => {
                           const isAssigned = item.member_ids.includes(m.id)
-                          const isPayer = m.id === bill.payer_id
-                          if (isPayer) return null
                           return (
                             <button
                               key={m.id}
+                              type="button"
                               className={`dispute-member-chip${isAssigned ? ' active' : ''}`}
                               onClick={() => toggleMember(idx, m.id)}
                             >

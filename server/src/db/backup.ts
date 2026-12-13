@@ -316,12 +316,12 @@ async function executeBackup(options?: BackupOptions): Promise<BackupSummary> {
     const tableCount = await verifyDuckDbSnapshot(stagingDbPath);
     const dbSizeBytes = fs.statSync(stagingDbPath).size;
 
-    // 3. Stage uploads directory safely
+    // 3. Stage uploads directory safely without blocking main event loop
     const stagedUploadsDir = path.join(stagingDir, 'uploads');
     if (fs.existsSync(cfg.uploadsDir)) {
-      fs.cpSync(cfg.uploadsDir, stagedUploadsDir, { recursive: true });
+      await fs.promises.cp(cfg.uploadsDir, stagedUploadsDir, { recursive: true });
     } else {
-      fs.mkdirSync(stagedUploadsDir, { recursive: true });
+      await fs.promises.mkdir(stagedUploadsDir, { recursive: true });
     }
     const uploadsStats = getDirStats(stagedUploadsDir);
 

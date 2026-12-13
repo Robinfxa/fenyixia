@@ -1,4 +1,12 @@
-import { api, setAuthToken, setStoredUser, getStoredUser, subscribeAuthChange } from '../apiClient';
+import {
+  api,
+  getAuthToken,
+  setAuthToken,
+  setStoredUser,
+  getStoredUser,
+  clearAuthSession,
+  subscribeAuthChange,
+} from '../apiClient';
 
 export interface User {
   id: string;
@@ -6,11 +14,13 @@ export interface User {
   name?: string;
   emoji?: string;
   color?: string;
+  avatar_url?: string | null;
   profile_completed?: boolean;
   user_metadata?: {
     name?: string;
     emoji?: string;
     color?: string;
+    avatar_url?: string | null;
     profile_completed?: boolean;
   };
 }
@@ -26,58 +36,72 @@ export interface UserIdentity {
 }
 
 export async function getCurrentUser(): Promise<User | null> {
+  const token = getAuthToken();
+  if (!token) {
+    clearAuthSession();
+    return null;
+  }
+
   const cached = getStoredUser();
   try {
     const res = await api.get<{ user: User }>('/api/auth/me');
     if (res?.user) {
-      setStoredUser(res.user);
+      setStoredUser(res.user, 'USER_UPDATED');
       return res.user;
     }
-  } catch {
-    // If token invalid, clear
-    if (!cached) return null;
+    return null;
+  } catch (err: any) {
+    if (err?.status === 401) {
+      clearAuthSession();
+      return null;
+    }
+    // Only fall back to cached user on transient offline/network error (not 401)
+    return cached;
   }
-  return cached;
 }
 
-export async function signUp(email: string, password: string): Promise<{ user: User; session: any }> {
+export async function signUp(
+  email: string,
+  password: string,
+  inviteToken?: string
+): Promise<{ user: User; session: any }> {
   const res = await api.post<{ user: User; token: string; session: any }>('/api/auth/signup', {
     email,
     password,
     pin: password,
+    invite_token: inviteToken || undefined,
   });
 
   if (res.token) {
     setAuthToken(res.token);
-    setStoredUser(res.user);
+    setStoredUser(res.user, 'SIGNED_IN');
   }
 
   return { user: res.user, session: res.session };
 }
 
-export async function resendVerification(email: string): Promise<void> {
-  // Local backend accounts are auto-verified
-  console.log('Verification resend requested for:', email);
-}
-
-export async function signIn(email: string, password: string): Promise<{ user: User; session: any }> {
+export async function signIn(
+  email: string,
+  password: string,
+  inviteToken?: string
+): Promise<{ user: User; session: any }> {
   const res = await api.post<{ user: User; token: string; session: any }>('/api/auth/login', {
     email,
     password,
     pin: password,
+    invite_token: inviteToken || undefined,
   });
 
   if (res.token) {
     setAuthToken(res.token);
-    setStoredUser(res.user);
+    setStoredUser(res.user, 'SIGNED_IN');
   }
 
   return { user: res.user, session: res.session };
 }
 
 export async function signOut(): Promise<void> {
-  setAuthToken(null);
-  setStoredUser(null);
+  clearAuthSession();
 }
 
 export function onAuthChange(callback: (user: User | null, event: string) => void) {
@@ -109,7 +133,8 @@ export async function checkProfileCompleted(userId: string): Promise<boolean> {
   try {
     const res = await api.get<{ profileCompleted: boolean }>(`/api/auth/check-profile/${userId}`);
     return res.profileCompleted === true;
-  } catch {
+  } catch (err: any) {
+    if (err?.status === 401) return false;
     return true;
   }
 }
@@ -127,7 +152,7 @@ export async function updateProfile(
     avatar_url: avatarUrl,
   });
   if (res?.user) {
-    setStoredUser(res.user);
+    setStoredUser(res.user, 'USER_UPDATED');
   }
 }
 
@@ -136,24 +161,4 @@ export async function uploadAvatar(blob: Blob, ext: string = 'jpg'): Promise<str
   formData.append('image', blob, `avatar.${ext}`);
   const res = await api.post<{ url: string }>('/api/upload/avatar', formData);
   return res.url;
-}
-
-// ── Google OAuth Placeholder (Compatible with existing buttons) ───────
-
-export async function signInWithGoogle(): Promise<void> {
-  console.log('Initiating Google login flow via local backend session');
-  // For demo/local environments, sign in as Robin admin or prompt email
-  window.location.href = `${window.location.origin}${import.meta.env.BASE_URL}login?email=robinfxa@gmail.com`;
-}
-
-export async function getGoogleIdentity(): Promise<UserIdentity | null> {
-  return null;
-}
-
-export async function linkGoogle(): Promise<void> {
-  console.log('Link Google identity requested');
-}
-
-export async function unlinkGoogle(identity: UserIdentity): Promise<void> {
-  console.log('Unlink Google requested:', identity);
 }

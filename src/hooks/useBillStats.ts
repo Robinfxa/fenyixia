@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import type { Bill } from '../lib/types'
 import { getCategoryForIcon, CATEGORY_COLORS } from '../lib/constants'
+import { fmtMoney, getMemberBillShare, isMemberPaidOnBill, roundCents } from '../lib/utils'
 
 export type TimeframeMode = 'month' | 'quarter' | 'year' | 'all'
 
@@ -257,27 +258,27 @@ export function useBillStats(
         myConsumption += myShare
       }
 
-      // Fronted calculations
+      // Fronted calculations (accurate per-member item share & weekly settlement awareness)
       if (isPayer) {
-        totalFronted += b.total_amount
-        const othersShare = Math.max(0, b.total_amount - myShare)
+        totalFronted = roundCents(totalFronted + b.total_amount)
         const nonPayerMembers = b.members.filter(m => m.id !== userId)
-        const perMember = nonPayerMembers.length > 0 ? othersShare / nonPayerMembers.length : 0
 
         for (const m of nonPayerMembers) {
-          const isSettled = b.settled || b._manualPaidUserIds?.has(m.id) || b._proofUserIds?.has(m.id)
+          const memberShare = getMemberBillShare(b, m.id)
+          if (memberShare <= 0) continue
+          const isSettled = isMemberPaidOnBill(b, m.id, userId)
           if (isSettled) {
-            reimbursedToMe += perMember
+            reimbursedToMe = roundCents(reimbursedToMe + memberShare)
           } else {
-            pendingToMe += perMember
+            pendingToMe = roundCents(pendingToMe + memberShare)
           }
         }
       } else {
         // Someone else paid
         if (myShare > 0) {
-          const isSettled = b.settled || b._manualPaidUserIds?.has(userId) || b._hasMeProof
+          const isSettled = isMemberPaidOnBill(b, userId, userId)
           if (!isSettled) {
-            iOweOthers += myShare
+            iOweOthers = roundCents(iOweOthers + myShare)
           }
         }
       }
@@ -347,29 +348,23 @@ export function useBillStats(
         if (!entry) continue
 
         entry.jointBillsCount += 1
-        entry.totalTurnover += b.total_amount
+        entry.totalTurnover = roundCents(entry.totalTurnover + b.total_amount)
 
-        let theirShare = 0
-        if (b.items && b.items.length > 0) {
-          b.items.forEach(it => {
-            if (it.members?.some(mem => mem.id === m.id) && it.members.length > 0) {
-              theirShare += (it.price * it.qty) / it.members.length
-            }
-          })
-        }
-        if (theirShare === 0) {
-          theirShare = b.members.length > 0 ? b.total_amount / b.members.length : 0
-        }
+        const theirShare = getMemberBillShare(b, m.id)
 
+        // Bilateral debt only exists when either I am the payer or `m` is the payer
+        const isDirectDebtBill = isPayer || b.payer_id === m.id
         const isSettled = isPayer
-          ? (b.settled || b._manualPaidUserIds?.has(m.id) || b._proofUserIds?.has(m.id))
-          : (b.settled || b._manualPaidUserIds?.has(userId) || b._hasMeProof)
+          ? isMemberPaidOnBill(b, m.id, userId)
+          : b.payer_id === m.id
+            ? isMemberPaidOnBill(b, userId, userId)
+            : Boolean(b.settled)
 
-        if (!isSettled) {
-          if (isPayer) {
-            entry.theyOweMe += theirShare
-          } else if (b.payer_id === m.id) {
-            entry.iOweThem += myShare
+        if (isDirectDebtBill && !isSettled) {
+          if (isPayer && theirShare > 0) {
+            entry.theyOweMe = roundCents(entry.theyOweMe + theirShare)
+          } else if (b.payer_id === m.id && myShare > 0) {
+            entry.iOweThem = roundCents(entry.iOweThem + myShare)
           }
         }
 
@@ -388,6 +383,8 @@ export function useBillStats(
 
       // If user wasn't the payer and payer wasn't in otherMembers (edge case)
       if (!isPayer && b.payer_id && !friendMap.has(b.payer_id)) {
+        const payerSettled = isMemberPaidOnBill(b, userId, userId)
+        const payerShare = getMemberBillShare(b, b.payer_id)
         const entry = {
           id: b.payer_id,
           name: b.payer_name,
@@ -396,7 +393,7 @@ export function useBillStats(
           jointBillsCount: 1,
           totalTurnover: b.total_amount,
           theyOweMe: 0,
-          iOweThem: b.settled || b._manualPaidUserIds?.has(userId) || b._hasMeProof ? 0 : myShare,
+          iOweThem: payerSettled ? 0 : myShare,
           bills: [{
             id: b.id,
             title: b.title,
@@ -404,9 +401,9 @@ export function useBillStats(
             date: b.date,
             total_amount: b.total_amount,
             my_share: myShare,
-            their_share: b.total_amount - myShare,
+            their_share: payerShare,
             iPaid: false,
-            isSettled: Boolean(b.settled || b._manualPaidUserIds?.has(userId) || b._hasMeProof),
+            isSettled: payerSettled,
           }],
         }
         friendMap.set(b.payer_id, entry)
@@ -610,7 +607,7 @@ export function useBillStats(
       },
       {
         title: '单均开销指数',
-        value: `¥${avgBillAmount.toFixed(1)}`,
+        value: fmtMoney(avgBillAmount),
         subtitle: `共参与 ${totalBillsCount} 笔聚会活动`,
         icon: '📊',
         color: '#30D158',
@@ -618,7 +615,7 @@ export function useBillStats(
       {
         title: '垫付回款率',
         value: `${settlementRate.toFixed(0)}%`,
-        subtitle: pendingToMe > 0 ? `尚有 ¥${pendingToMe.toFixed(1)} 待收回` : '垫付款已全部收齐！',
+        subtitle: pendingToMe > 0 ? `尚有 ${fmtMoney(pendingToMe)} 待收回` : '垫付款已全部收齐！',
         icon: '💳',
         color: pendingToMe > 0 ? '#FF9500' : '#30D158',
       },

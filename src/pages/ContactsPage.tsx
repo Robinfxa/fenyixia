@@ -5,6 +5,7 @@ import { addFriend } from '../lib/api/friends'
 import type { FriendWithAlias } from '../lib/api/friends'
 import { useFriends, useReceivedRequests, mutateAllFriendData } from '../hooks/useFriends'
 import { groupByInitial, getActiveLetters, LETTERS } from '../lib/pinyin'
+import { copyToClipboard } from '../lib/utils'
 import BottomNav from '../components/Layout/BottomNav'
 
 export default function ContactsPage({ onAddClick }: { onAddClick?: () => void }) {
@@ -51,18 +52,41 @@ export default function ContactsPage({ onAddClick }: { onAddClick?: () => void }
 
   // ── Server-side email search ──
   const [emailSearching, setEmailSearching] = useState(false)
+  const [lastInviteLink, setLastInviteLink] = useState<{ email: string; url: string } | null>(null)
   const handleEmailSearch = async () => {
     if (!search.trim()) return
+    const targetEmail = search.trim()
     setEmailSearching(true)
     try {
-      const result = await addFriend(search.trim())
+      const result = await addFriend(targetEmail)
       switch (result.type) {
-        case 'request_sent': showToast('好友申请已发送'); break
-        case 'auto_accepted': showToast('已互相添加为好友'); break
-        case 'already_friends': showToast('对方已是你的好友'); break
-        case 'already_requested': showToast('已发送过申请，等待对方确认'); break
-        case 'invited': showToast(`已发送邀请邮件到 ${result.email}`); break
-        case 'already_invited': showToast('已邀请过该用户，等待对方注册'); break
+        case 'request_sent':
+          showToast('好友申请已发送')
+          break
+        case 'auto_accepted':
+          showToast('已互相添加为好友')
+          break
+        case 'already_friends':
+          showToast('对方已是你的好友')
+          break
+        case 'already_requested':
+          showToast('已发送过申请，等待对方确认')
+          break
+        case 'invited':
+        case 'already_invited': {
+          const emailParam = result.email || targetEmail
+          const inviteUrl = result.token
+            ? `${window.location.origin}/login?invite=${encodeURIComponent(result.token)}&email=${encodeURIComponent(emailParam)}`
+            : `${window.location.origin}/login?email=${encodeURIComponent(emailParam)}`
+          setLastInviteLink({ email: emailParam, url: inviteUrl })
+          const copied = await copyToClipboard(inviteUrl)
+          showToast(
+            copied
+              ? '该邮箱尚未注册，专属邀请链接已复制，发给好友注册即可自动加好友'
+              : '该邮箱尚未注册，请复制下方邀请链接发送给好友'
+          )
+          break
+        }
       }
       setSearch('')
       mutateAllFriendData()
@@ -115,8 +139,48 @@ export default function ContactsPage({ onAddClick }: { onAddClick?: () => void }
                 opacity: emailSearching ? 0.5 : 1,
               }}
             >
-              {emailSearching ? '搜索中...' : `搜索用户: ${search}`}
+              {emailSearching ? '搜索中...' : `添加 / 邀请邮箱: ${search}`}
             </button>
+          )}
+          {lastInviteLink && (
+            <div style={{
+              marginTop: 8, padding: '12px 14px', borderRadius: 12,
+              background: 'rgba(10, 132, 255, 0.1)', border: '1px solid rgba(10, 132, 255, 0.28)',
+              display: 'flex', flexDirection: 'column', gap: 8,
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--blue)' }}>
+                  🔗 邀请 {lastInviteLink.email} 注册加好友
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLastInviteLink(null)}
+                  style={{ background: 'none', border: 'none', color: 'var(--label3)', cursor: 'pointer', fontSize: 13 }}
+                >
+                  ✕
+                </button>
+              </div>
+              <div style={{
+                fontSize: 11, color: 'var(--label2)', fontFamily: 'monospace',
+                wordBreak: 'break-all', background: 'var(--bg2)', padding: '6px 8px', borderRadius: 8,
+              }}>
+                {lastInviteLink.url}
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyToClipboard(lastInviteLink.url)
+                  showToast(ok ? '邀请链接已复制' : '复制失败，请长按链接手动复制')
+                }}
+                style={{
+                  padding: '8px', borderRadius: 8, border: 'none',
+                  background: 'var(--blue)', color: '#fff', fontSize: 13,
+                  fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit',
+                }}
+              >
+                📋 一键复制邀请链接
+              </button>
+            </div>
           )}
         </div>
 

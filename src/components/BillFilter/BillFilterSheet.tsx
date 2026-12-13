@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react'
 import type { Bill } from '../../lib/types'
 import type { FriendWithAlias } from '../../lib/api/friends'
+import { getLocalISODate, getMemberBillShare, isMemberPaidOnBill } from '../../lib/utils'
 import BottomSheet from '../shared/BottomSheet'
 
 export interface BillFilterOptions {
@@ -47,30 +48,29 @@ export function filterBills(bills: Bill[], opts: BillFilterOptions, currentUserI
   const kw = opts.keyword.trim().toLowerCase()
   const now = new Date()
 
-  // Pre-calculate date boundaries
-  let rangeStart: Date | null = null
-  let rangeEnd: Date | null = null
+  // Pre-calculate local calendar 'YYYY-MM-DD' boundaries (no UTC shift)
+  let rangeStartStr: string | null = null
+  let rangeEndStr: string | null = null
 
   if (opts.dateRange === 'this_week') {
     const day = now.getDay() || 7
-    rangeStart = new Date(now)
-    rangeStart.setDate(now.getDate() - day + 1)
-    rangeStart.setHours(0, 0, 0, 0)
-    rangeEnd = new Date(now)
-    rangeEnd.setHours(23, 59, 59, 999)
+    const start = new Date(now)
+    start.setDate(now.getDate() - day + 1)
+    rangeStartStr = getLocalISODate(start)
+    rangeEndStr = getLocalISODate(now)
   } else if (opts.dateRange === 'this_month') {
-    rangeStart = new Date(now.getFullYear(), now.getMonth(), 1)
-    rangeEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
+    const start = new Date(now.getFullYear(), now.getMonth(), 1)
+    const end = new Date(now.getFullYear(), now.getMonth() + 1, 0)
+    rangeStartStr = getLocalISODate(start)
+    rangeEndStr = getLocalISODate(end)
   } else if (opts.dateRange === 'last_3_months') {
-    rangeStart = new Date(now.getFullYear(), now.getMonth() - 2, 1)
-    rangeEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
+    const start = new Date(now.getFullYear(), now.getMonth() - 2, 1)
+    const end = new Date(now.getFullYear(), now.getMonth() + 1, 0)
+    rangeStartStr = getLocalISODate(start)
+    rangeEndStr = getLocalISODate(end)
   } else if (opts.dateRange === 'custom') {
-    if (opts.startDate) {
-      rangeStart = new Date(`${opts.startDate}T00:00:00`)
-    }
-    if (opts.endDate) {
-      rangeEnd = new Date(`${opts.endDate}T23:59:59`)
-    }
+    if (opts.startDate) rangeStartStr = opts.startDate.slice(0, 10)
+    if (opts.endDate) rangeEndStr = opts.endDate.slice(0, 10)
   }
 
   const minAmt = opts.minAmount !== '' && opts.minAmount !== undefined ? Number(opts.minAmount) : null
@@ -88,12 +88,12 @@ export function filterBills(bills: Bill[], opts: BillFilterOptions, currentUserI
       }
     }
 
-    // 2. Date filtering
-    if (rangeStart || rangeEnd) {
-      const billDate = new Date(bill.date)
-      if (!isNaN(billDate.getTime())) {
-        if (rangeStart && billDate < rangeStart) return false
-        if (rangeEnd && billDate > rangeEnd) return false
+    // 2. Date filtering (pure YYYY-MM-DD lexicographical comparison)
+    if (rangeStartStr || rangeEndStr) {
+      const billDateStr = (bill.date || '').trim().slice(0, 10)
+      if (billDateStr.length === 10) {
+        if (rangeStartStr && billDateStr < rangeStartStr) return false
+        if (rangeEndStr && billDateStr > rangeEndStr) return false
       }
     }
 
@@ -111,14 +111,23 @@ export function filterBills(bills: Bill[], opts: BillFilterOptions, currentUserI
     // 4. Amount filtering
     let targetAmount = bill.total_amount
     if (opts.amountType === 'my_share') {
-      targetAmount = bill.my_share ?? bill.per_amount ?? 0
+      targetAmount = bill.my_share ?? getMemberBillShare(bill, currentUserId)
     }
     if (minAmt !== null && targetAmount < minAmt) return false
     if (maxAmt !== null && targetAmount > maxAmt) return false
 
-    // 5. Settled status
-    if (opts.settledStatus === 'settled' && !bill.settled) return false
-    if (opts.settledStatus === 'unsettled' && bill.settled) return false
+    // 5. Settled status (user-perspective actual settlement state)
+    if (opts.settledStatus !== 'all') {
+      const isEffectivelySettled = bill.settled || (
+        bill.payer_id === currentUserId
+          ? (bill.members || [])
+              .filter(m => m.id !== currentUserId && getMemberBillShare(bill, m.id) > 0)
+              .every(m => isMemberPaidOnBill(bill, m.id, currentUserId))
+          : isMemberPaidOnBill(bill, currentUserId, currentUserId)
+      )
+      if (opts.settledStatus === 'settled' && !isEffectivelySettled) return false
+      if (opts.settledStatus === 'unsettled' && isEffectivelySettled) return false
+    }
 
     return true
   })
@@ -126,8 +135,11 @@ export function filterBills(bills: Bill[], opts: BillFilterOptions, currentUserI
 
 interface BillFilterSheetProps {
   options: BillFilterOptions
+  baseBills?: Bill[]
   friends: FriendWithAlias[]
   currentUserId: string
+  currentUserName?: string
+  currentUserEmoji?: string
   matchingCount: number
   onClose: () => void
   onApply: (newOptions: BillFilterOptions) => void
@@ -136,8 +148,11 @@ interface BillFilterSheetProps {
 
 export default function BillFilterSheet({
   options: initialOptions,
+  baseBills,
   friends,
   currentUserId,
+  currentUserName,
+  currentUserEmoji,
   matchingCount,
   onClose,
   onApply,
@@ -145,6 +160,11 @@ export default function BillFilterSheet({
 }: BillFilterSheetProps) {
   const [draft, setDraft] = useState<BillFilterOptions>({ ...initialOptions })
   const [memberSearch, setMemberSearch] = useState('')
+
+  const liveMatchingCount = useMemo(() => {
+    if (!baseBills) return matchingCount
+    return filterBills(baseBills, draft, currentUserId).length
+  }, [baseBills, draft, currentUserId, matchingCount])
 
   // Member toggle
   const toggleMember = (id: string) => {
@@ -288,10 +308,10 @@ export default function BillFilterSheet({
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
             {([
               { label: '不限', min: '', max: '' },
-              { label: '< ¥50', min: '', max: 50 },
-              { label: '¥50 ~ ¥200', min: 50, max: 200 },
-              { label: '¥200 ~ ¥1000', min: 200, max: 1000 },
-              { label: '> ¥1000', min: 1000, max: '' },
+              { label: '< CA$50', min: '', max: 50 },
+              { label: 'CA$50 ~ 200', min: 50, max: 200 },
+              { label: 'CA$200 ~ 1000', min: 200, max: 1000 },
+              { label: '> CA$1000', min: 1000, max: '' },
             ] as const).map((p, idx) => {
               const sel = draft.minAmount === p.min && draft.maxAmount === p.max
               return (
@@ -317,7 +337,7 @@ export default function BillFilterSheet({
           {/* Custom inputs */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <div style={{ flex: 1, position: 'relative' }}>
-              <span style={{ position: 'absolute', left: 10, top: 10, color: 'var(--label3)', fontSize: 13 }}>¥</span>
+              <span style={{ position: 'absolute', left: 10, top: 11, color: 'var(--label3)', fontSize: 11, fontWeight: 600 }}>CA$</span>
               <input
                 type="number"
                 placeholder="最低"
@@ -327,7 +347,7 @@ export default function BillFilterSheet({
                   minAmount: e.target.value === '' ? '' : Number(e.target.value),
                 }))}
                 style={{
-                  width: '100%', padding: '8px 10px 8px 24px', borderRadius: 10,
+                  width: '100%', padding: '8px 10px 8px 36px', borderRadius: 10,
                   border: '1px solid var(--sep)', background: 'var(--bg3)',
                   color: 'var(--label1)', fontSize: 14, outline: 'none', boxSizing: 'border-box',
                 }}
@@ -335,7 +355,7 @@ export default function BillFilterSheet({
             </div>
             <span style={{ color: 'var(--label3)' }}>~</span>
             <div style={{ flex: 1, position: 'relative' }}>
-              <span style={{ position: 'absolute', left: 10, top: 10, color: 'var(--label3)', fontSize: 13 }}>¥</span>
+              <span style={{ position: 'absolute', left: 10, top: 11, color: 'var(--label3)', fontSize: 11, fontWeight: 600 }}>CA$</span>
               <input
                 type="number"
                 placeholder="最高"
@@ -345,7 +365,7 @@ export default function BillFilterSheet({
                   maxAmount: e.target.value === '' ? '' : Number(e.target.value),
                 }))}
                 style={{
-                  width: '100%', padding: '8px 10px 8px 24px', borderRadius: 10,
+                  width: '100%', padding: '8px 10px 8px 36px', borderRadius: 10,
                   border: '1px solid var(--sep)', background: 'var(--bg3)',
                   color: 'var(--label1)', fontSize: 14, outline: 'none', boxSizing: 'border-box',
                 }}
@@ -424,6 +444,38 @@ export default function BillFilterSheet({
             display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8,
             maxHeight: 180, overflowY: 'auto', padding: '2px 0',
           }}>
+            {(!memberSearch.trim() || '我自己'.includes(memberSearch.toLowerCase()) || (currentUserName || '').toLowerCase().includes(memberSearch.toLowerCase())) && (() => {
+              const sel = draft.memberIds.includes(currentUserId)
+              return (
+                <button
+                  key="self"
+                  type="button"
+                  onClick={() => toggleMember(currentUserId)}
+                  style={{
+                    display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4,
+                    padding: '8px 4px', borderRadius: 10,
+                    background: sel ? 'rgba(10, 132, 255, 0.12)' : 'var(--bg3)',
+                    border: sel ? '1.5px solid var(--blue)' : '1px solid transparent',
+                    cursor: 'pointer', fontFamily: 'inherit', position: 'relative',
+                  }}
+                >
+                  <span style={{ fontSize: 20 }}>{currentUserEmoji || '👤'}</span>
+                  <span style={{
+                    fontSize: 11, color: sel ? 'var(--blue)' : 'var(--label1)',
+                    maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                  }}>
+                    我自己
+                  </span>
+                  {sel && (
+                    <span style={{
+                      position: 'absolute', top: 3, right: 3, width: 14, height: 14,
+                      borderRadius: '50%', background: 'var(--blue)', color: '#fff',
+                      fontSize: 10, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    }}>✓</span>
+                  )}
+                </button>
+              )
+            })()}
             {filteredFriends.map(f => {
               const sel = draft.memberIds.includes(f.id)
               return (
@@ -488,7 +540,7 @@ export default function BillFilterSheet({
               fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit',
             }}
           >
-            应用筛选 {matchingCount >= 0 ? `(${matchingCount} 条账单)` : ''}
+            应用筛选 {liveMatchingCount >= 0 ? `(${liveMatchingCount} 条账单)` : ''}
           </button>
         </div>
 

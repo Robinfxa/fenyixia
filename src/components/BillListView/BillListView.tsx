@@ -1,5 +1,6 @@
 import { motion } from 'framer-motion'
 import type { Bill } from '../../lib/types'
+import { fmtISODate, fmtMoney } from '../../lib/utils'
 
 interface BillListViewProps {
     bills: Bill[]
@@ -50,8 +51,8 @@ export default function BillListView({ bills, showMyShare, onSelectBill }: BillL
                         </div>
                         <div style={{ fontSize: 12, color: 'var(--label3)', marginTop: 3 }}>
                             {showMyShare
-                                ? `付给 ${bill.payer_emoji} ${bill.payer_name} · ${new Date(bill.date).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })}日${bill.settled ? (bill._settlement ? ' · 🗓️ 周结清' : ' · ✅ 已结清') : (bill._memberSettlements && Object.keys(bill._memberSettlements).length > 0 ? ' · 🗓️ 部分周结' : '')}`
-                                : `${new Date(bill.date).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })}日${bill.settled ? (bill._settlement ? ' · 🗓️ 周结清' : ' · ✅ 已结清') : (bill._memberSettlements && Object.keys(bill._memberSettlements).length > 0 ? ' · 🗓️ 部分周结' : '')}`
+                                ? `付给 ${bill.payer_emoji} ${bill.payer_name} · ${fmtISODate(bill.date)}${bill.settled ? (bill._settlement ? ' · 🗓️ 周结清' : ' · ✅ 已结清') : (bill._memberSettlements && Object.keys(bill._memberSettlements).length > 0 ? ' · 🗓️ 部分周结' : '')}`
+                                : `${fmtISODate(bill.date)}${bill.settled ? (bill._settlement ? ' · 🗓️ 周结清' : ' · ✅ 已结清') : (bill._memberSettlements && Object.keys(bill._memberSettlements).length > 0 ? ' · 🗓️ 部分周结' : '')}`
                             }
                         </div>
                     </div>
@@ -59,7 +60,7 @@ export default function BillListView({ bills, showMyShare, onSelectBill }: BillL
                         {showMyShare ? (
                             <>
                                 <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--orange)' }}>
-                                    CA$ {bill.my_share?.toLocaleString('en-CA', { minimumFractionDigits: 2 })}
+                                    {fmtMoney(bill.my_share ?? 0)}
                                 </div>
                                 <div style={{ fontSize: 11, color: 'var(--label3)', marginTop: 2 }}>
                                     我的份额
@@ -67,7 +68,7 @@ export default function BillListView({ bills, showMyShare, onSelectBill }: BillL
                             </>
                         ) : (
                             <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--label1)' }}>
-                                CA$ {bill.total_amount?.toLocaleString('en-CA', { minimumFractionDigits: 0 })}
+                                {fmtMoney(bill.total_amount ?? 0)}
                             </div>
                         )}
                     </div>

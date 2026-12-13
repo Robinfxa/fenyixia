@@ -8,7 +8,9 @@ import { getFriendsByTag } from '../../lib/api/tags'
 import BottomSheet from '../shared/BottomSheet'
 import { useAuth } from '../../hooks/useAuth'
 import { useProfile } from '../../hooks/useProfile'
+import { mutateBills } from '../../hooks/useBills'
 import { useToast } from '../../contexts/ToastContext'
+import { getLocalISODate, roundCents, ICON_COLORS } from '../../lib/utils'
 
 const ICON_LIST = ['🍔', '🍕', '🍣', '🍜', '🧋', '☕', '🍰', '🎮', '🎬', '🛒',
     '✈️', '🏨', '⛽', '💊', '🎁', '🎪', '🎵', '🏋️', '🛁', '💡', '🧴', '🛵', '🚌', '🍻']
@@ -55,20 +57,61 @@ function newItem(): EditItem {
 function applyDiscountSpread(items: EditItem[]): EditItem[] {
     let result = items.map(it => ({ ...it }))
     const spreadItems = result.filter(it => it.spreadDiscount && parseFloat(it.price) < 0)
-    for (const disc of spreadItems) {
-        const discTotal = Math.abs(parseFloat(disc.price) * (parseFloat(disc.qty) || 1))
-        const positives = result.filter(it => !it.spreadDiscount && parseFloat(it.price) > 0)
-        const posTotal = positives.reduce((s, it) => s + parseFloat(it.price) * (parseFloat(it.qty) || 1), 0)
-        if (posTotal <= 0) continue
-        result = result.map(it => {
-            if (it.spreadDiscount || parseFloat(it.price) <= 0) return it
-            const itemTotal = parseFloat(it.price) * (parseFloat(it.qty) || 1)
-            const share = discTotal * (itemTotal / posTotal)
-            const newPrice = Math.round((parseFloat(it.price) - share / (parseFloat(it.qty) || 1)) * 100) / 100
-            return { ...it, price: String(newPrice) }
-        })
+    if (spreadItems.length === 0) return result
+
+    const totalDiscount = roundCents(
+        spreadItems.reduce((s, disc) => s + Math.abs(parseFloat(disc.price) * (parseFloat(disc.qty) || 1)), 0)
+    )
+    const positiveIndices = result
+        .map((it, idx) => (!it.spreadDiscount && parseFloat(it.price) > 0 ? idx : -1))
+        .filter(idx => idx >= 0)
+    const posTotal = roundCents(
+        positiveIndices.reduce((s, idx) => {
+            const it = result[idx]!
+            return s + parseFloat(it.price) * (parseFloat(it.qty) || 1)
+        }, 0)
+    )
+
+    if (posTotal <= 0 || totalDiscount <= 0) {
+        return result.filter(it => !(it.spreadDiscount && parseFloat(it.price) < 0))
     }
-    return result.filter(it => !it.spreadDiscount || parseFloat(it.price) >= 0)
+
+    const targetTotalCents = Math.max(0, Math.round((posTotal - totalDiscount) * 100))
+    const rawLineTargets = positiveIndices.map(idx => {
+        const it = result[idx]!
+        const itemTotal = parseFloat(it.price) * (parseFloat(it.qty) || 1)
+        const exactCents = (itemTotal / posTotal) * targetTotalCents
+        const floorCents = Math.floor(exactCents)
+        return { idx, floorCents, remainder: exactCents - floorCents }
+    })
+
+    let leftover = targetTotalCents - rawLineTargets.reduce((s, x) => s + x.floorCents, 0)
+    const byRemainder = [...rawLineTargets].sort((a, b) => b.remainder - a.remainder)
+    for (let i = 0; i < byRemainder.length && leftover > 0; i++) {
+        byRemainder[i]!.floorCents += 1
+        leftover -= 1
+    }
+
+    for (const entry of rawLineTargets) {
+        const it = result[entry.idx]!
+        const qty = parseFloat(it.qty) || 1
+        const targetLineAmount = entry.floorCents / 100
+        const candidateUnit = roundCents(targetLineAmount / qty)
+        if (Math.round(candidateUnit * qty * 100) === entry.floorCents) {
+            result[entry.idx] = { ...it, price: String(candidateUnit) }
+        } else {
+            // Preserve exact penny conservation when qty doesn't divide evenly
+            const suffix = qty !== 1 ? ` (×${it.qty})` : ''
+            result[entry.idx] = {
+                ...it,
+                name: it.name.endsWith(suffix) ? it.name : `${it.name}${suffix}`,
+                qty: '1',
+                price: String(roundCents(targetLineAmount)),
+            }
+        }
+    }
+
+    return result.filter(it => !(it.spreadDiscount && parseFloat(it.price) < 0))
 }
 
 function computePreviewPrices(items: EditItem[]): Map<number, string> | null {
@@ -100,6 +143,7 @@ export default function BillSheet({ bill, friends, groups, tags, onClose, onSave
     const [icon, setIcon] = useState(bill?.icon || '🧾')
     const [title, setTitle] = useState(bill?.title || '')
     const [description, setDescription] = useState(bill?.description || '')
+    const [date, setDate] = useState((bill?.date || '').slice(0, 10) || getLocalISODate())
     const [items, setItems] = useState<EditItem[]>(bill ? bill.items.map(itemToEdit) : [newItem()])
     const [saving, setSaving] = useState(false)
     const [error, setError] = useState('')
@@ -110,6 +154,13 @@ export default function BillSheet({ bill, friends, groups, tags, onClose, onSave
     const [isDragging, setIsDragging] = useState(false)
     const [dropTarget, setDropTarget] = useState<number | null>(null)
     const itemCardRefs = useRef<(HTMLDivElement | null)[]>([])
+    const dragCleanupRef = useRef<(() => void) | null>(null)
+
+    useEffect(() => {
+        return () => {
+            dragCleanupRef.current?.()
+        }
+    }, [])
 
     // Pre-resolve tag members for instant drag assignment
     const [resolvedTags, setResolvedTags] = useState<Record<string, string[]>>({})
@@ -236,16 +287,28 @@ export default function BillSheet({ bill, friends, groups, tags, onClose, onSave
             cleanup()
         }
 
+        const onCancel = () => {
+            cleanup()
+        }
+
         const cleanup = () => {
             ghost?.remove()
+            ghost = null
             setIsDragging(false)
             setDropTarget(null)
             document.removeEventListener('pointermove', onMove)
             document.removeEventListener('pointerup', onUp)
+            document.removeEventListener('pointercancel', onCancel)
+            if (dragCleanupRef.current === cleanup) {
+                dragCleanupRef.current = null
+            }
         }
 
+        dragCleanupRef.current?.()
+        dragCleanupRef.current = cleanup
         document.addEventListener('pointermove', onMove, { passive: true })
         document.addEventListener('pointerup', onUp, { once: true })
+        document.addEventListener('pointercancel', onCancel, { once: true })
     }
 
     const applyDrop = (itemIdx: number, drag: DragPayload) => {
@@ -322,19 +385,25 @@ export default function BillSheet({ bill, friends, groups, tags, onClose, onSave
             }
         }
 
-        // 检查价格与参与人
+        // 检查价格、数量与参与人（对于勾选了"分摊到商品"的折扣项，跳过成员必填校验）
         for (let i = 0; i < currentItems.length; i++) {
             const it = currentItems[i]
             if (!it) continue
+            const displayName = it.name || `第 ${i + 1} 个商品`
             const p = parseFloat(it.price)
-            if (isNaN(p) || p === 0) {
-                const displayName = it.name || `第 ${i + 1} 个商品`
-                showToast(`商品「${displayName}」单价不能为0`)
-                setError(`商品「${displayName}」单价不能为0`)
+            const q = parseFloat(it.qty)
+            if (isNaN(p) || !Number.isFinite(p)) {
+                showToast(`请填写商品「${displayName}」的有效单价`)
+                setError(`请填写商品「${displayName}」的有效单价`)
                 return
             }
-            if (!it.memberIds || it.memberIds.length === 0) {
-                const displayName = it.name || `第 ${i + 1} 个商品`
+            if (isNaN(q) || !Number.isFinite(q) || q <= 0) {
+                showToast(`商品「${displayName}」数量必须大于 0`)
+                setError(`商品「${displayName}」数量必须大于 0`)
+                return
+            }
+            const isSpreadDiscountRow = Boolean(it.spreadDiscount && p < 0)
+            if (!isSpreadDiscountRow && (!it.memberIds || it.memberIds.length === 0)) {
                 showToast(`请为「${displayName}」分配至少一名分摊成员`)
                 setError(`请为「${displayName}」分配至少一名分摊成员`)
                 return
@@ -342,21 +411,73 @@ export default function BillSheet({ bill, friends, groups, tags, onClose, onSave
         }
 
         const spreadItems = applyDiscountSpread(currentItems)
+        if (spreadItems.length === 0) {
+            showToast('分摊折扣后至少需保留一个有效商品')
+            setError('分摊折扣后至少需保留一个有效商品')
+            return
+        }
+
         const itemsPayload = spreadItems.map(it => ({
             name: it.name.trim(),
-            price: parseFloat(it.price),
-            qty: parseFloat(it.qty) || 1,
-            member_ids: it.memberIds.filter(Boolean),
+            price: roundCents(parseFloat(it.price)),
+            qty: roundCents(parseFloat(it.qty) || 1),
+            member_ids: Array.from(new Set(it.memberIds.filter(Boolean))),
         }))
+
+        const computedTotal = roundCents(itemsPayload.reduce((s, it) => s + it.price * it.qty, 0))
+        if (computedTotal <= 0) {
+            showToast('账单总金额必须大于 0（折扣不可超过商品总额）')
+            setError('账单总金额必须大于 0（折扣不可超过商品总额）')
+            return
+        }
+
+        const memberShares = new Map<string, number>()
+        for (const it of itemsPayload) {
+            if (it.member_ids.length === 0) {
+                showToast(`请为「${it.name}」分配至少一名分摊成员`)
+                setError(`请为「${it.name}」分配至少一名分摊成员`)
+                return
+            }
+            const perShare = (it.price * it.qty) / it.member_ids.length
+            for (const mid of it.member_ids) {
+                memberShares.set(mid, (memberShares.get(mid) || 0) + perShare)
+            }
+        }
+        for (const [mid, share] of memberShares.entries()) {
+            if (roundCents(share) < 0) {
+                const mName = allMembersById.get(mid)?.name || '成员'
+                showToast(`${mName} 的分摊净额不能为负数`)
+                setError(`${mName} 的分摊净额不能为负数`)
+                return
+            }
+        }
+
+        const finalDate = (date || '').slice(0, 10) || getLocalISODate()
+        const finalColor = bill?.color || ICON_COLORS[icon] || 'linear-gradient(135deg,#8E8E93,#636366)'
 
         setSaving(true)
         setError('')
         try {
             if (isCreate) {
-                await createBill({ icon, title: finalTitle, description: description.trim() || undefined, items: itemsPayload } as CreateBillData)
+                await createBill({
+                    icon,
+                    title: finalTitle,
+                    description: description.trim() || undefined,
+                    date: finalDate,
+                    color: finalColor,
+                    items: itemsPayload,
+                } as CreateBillData)
             } else {
-                await updateBill(bill.id, { icon, title: finalTitle, description: description.trim() || undefined, items: itemsPayload } as UpdateBillData)
+                await updateBill(bill.id, {
+                    icon,
+                    title: finalTitle,
+                    description: description.trim() || undefined,
+                    date: finalDate,
+                    color: finalColor,
+                    items: itemsPayload,
+                } as UpdateBillData)
             }
+            await mutateBills()
             showToast(isCreate ? '账单创建成功' : '账单已保存')
             onSaved()
             onClose()
@@ -406,8 +527,28 @@ export default function BillSheet({ bill, friends, groups, tags, onClose, onSave
                             value={title}
                             onChange={e => handleTitleChange(e.target.value)}
                         />
-                        <input className="bs-desc-input" type="text" placeholder="备注（可选）"
-                            value={description} onChange={e => setDescription(e.target.value)} />
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <input className="bs-desc-input" type="text" placeholder="备注（可选）"
+                                style={{ flex: 1, minWidth: 0 }}
+                                value={description} onChange={e => setDescription(e.target.value)} />
+                            <input
+                                type="date"
+                                aria-label="消费日期"
+                                value={date}
+                                onChange={e => setDate(e.target.value || getLocalISODate())}
+                                style={{
+                                    background: 'var(--bg3)',
+                                    border: '1px solid var(--sep)',
+                                    borderRadius: 8,
+                                    color: 'var(--label2)',
+                                    fontSize: 12,
+                                    padding: '4px 8px',
+                                    fontFamily: 'inherit',
+                                    colorScheme: 'dark',
+                                    flexShrink: 0,
+                                }}
+                            />
+                        </div>
                     </div>
                 </div>
 
@@ -503,7 +644,7 @@ export default function BillSheet({ bill, friends, groups, tags, onClose, onSave
                     const hasPositives = items.some((it, i) => i !== idx && parseFloat(it.price) > 0)
                     const preview = previewPrices?.get(idx)
                     const rawTotal = parseFloat(item.price) * (parseFloat(item.qty) || 1)
-                    const priceDisplay = item.price === '' || isNaN(rawTotal) ? '—' : `¥${rawTotal.toFixed(2)}`
+                    const priceDisplay = item.price === '' || isNaN(rawTotal) ? '—' : `CA$${rawTotal.toFixed(2)}`
 
                     return (
                         <div
@@ -528,7 +669,7 @@ export default function BillSheet({ bill, friends, groups, tags, onClose, onSave
                                 </div>
                                 <div className="bs-item-hdr-right">
                                     {preview
-                                        ? <span className="bs-price-preview">¥{preview}</span>
+                                        ? <span className="bs-price-preview">CA${preview}</span>
                                         : <span className="bs-price">{priceDisplay}</span>
                                     }
                                     <span className={`bs-chevron${isExpanded ? ' bs-chevron--up' : ''}`}>›</span>
@@ -597,7 +738,7 @@ export default function BillSheet({ bill, friends, groups, tags, onClose, onSave
                                         <span className="fl">单价</span>
                                         <input className="fi" type="number" inputMode="decimal" placeholder="0.00"
                                             value={item.price} onChange={e => updateItem(idx, { price: e.target.value })} />
-                                        {preview && <span className="discount-preview-label">→ ¥{preview}</span>}
+                                        {preview && <span className="discount-preview-label">→ CA${preview}</span>}
                                     </div>
                                     <div className="fg">
                                         <span className="fl">数量</span>

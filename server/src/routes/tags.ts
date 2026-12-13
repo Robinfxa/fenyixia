@@ -20,14 +20,19 @@ tagsRoute.get('/', async (c) => {
 // POST /api/tags - Create a tag
 tagsRoute.post('/', async (c) => {
   const user = c.get('user');
-  const body = await c.req.json();
-  const { name, color = '#0A84FF' } = body;
+  const body: any = await c.req.json().catch(() => ({}));
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 30) : '';
+  const color =
+    typeof body.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(body.color.trim())
+      ? body.color.trim()
+      : '#0A84FF';
 
-  if (!name) return c.json({ error: 'Name is required' }, 400);
+  if (!name) return c.json({ error: '请输入标签名称' }, 400);
 
   const existing = await db.queryOne(
     'SELECT id FROM user_tags WHERE user_id = ? AND name = ?',
-    user.id, name
+    user.id,
+    name
   );
   if (existing) {
     return c.json({ error: '标签已存在' }, 400);
@@ -36,28 +41,50 @@ tagsRoute.post('/', async (c) => {
   const tagId = crypto.randomUUID();
   await db.run(
     'INSERT INTO user_tags (id, user_id, name, color) VALUES (?, ?, ?, ?)',
-    tagId, user.id, name, color
+    tagId,
+    user.id,
+    name,
+    color
   );
 
   const created = await db.queryOne('SELECT id, name, color, created_at FROM user_tags WHERE id = ?', tagId);
   return c.json({ tag: created, data: created }, 201);
 });
 
-// PUT /api/tags/:id - Update tag
+// PUT /api/tags/:id - Update tag (with duplicate name check)
 tagsRoute.put('/:id', async (c) => {
   const user = c.get('user');
   const tagId = c.req.param('id');
-  const body = await c.req.json();
-  const { name, color } = body;
+  const body: any = await c.req.json().catch(() => ({}));
+  const cleanName = body.name !== undefined ? String(body.name).trim().slice(0, 30) || null : null;
+  const cleanColor =
+    body.color && /^#[0-9a-fA-F]{3,8}$/.test(String(body.color).trim())
+      ? String(body.color).trim()
+      : null;
 
   const existing = await db.queryOne('SELECT id FROM user_tags WHERE id = ? AND user_id = ?', tagId, user.id);
   if (!existing) {
     return c.json({ error: '标签不存在或无权修改' }, 404);
   }
 
+  if (cleanName) {
+    const conflict = await db.queryOne(
+      'SELECT id FROM user_tags WHERE user_id = ? AND name = ? AND id != ?',
+      user.id,
+      cleanName,
+      tagId
+    );
+    if (conflict) {
+      return c.json({ error: '同名标签已存在' }, 400);
+    }
+  }
+
   await db.run(
     'UPDATE user_tags SET name = COALESCE(?, name), color = COALESCE(?, color) WHERE id = ? AND user_id = ?',
-    name, color, tagId, user.id
+    cleanName,
+    cleanColor,
+    tagId,
+    user.id
   );
   return c.json({ success: true });
 });
@@ -85,7 +112,9 @@ tagsRoute.get('/friend/:friendshipId', async (c) => {
   const friendshipId = c.req.param('friendshipId');
   const friendship = await db.queryOne(
     'SELECT * FROM friendships WHERE id = ? AND (user_a = ? OR user_b = ?)',
-    friendshipId, user.id, user.id
+    friendshipId,
+    user.id,
+    user.id
   );
   if (!friendship) return c.json({ tags: [] });
 
@@ -94,7 +123,8 @@ tagsRoute.get('/friend/:friendshipId', async (c) => {
      FROM friend_tags ft
      JOIN user_tags t ON t.id = ft.tag_id
      WHERE ft.friend_id = ? AND ft.user_id = ?`,
-    friendshipId, user.id
+    friendshipId,
+    user.id
   );
 
   return c.json({ tags, data: tags });
@@ -104,13 +134,14 @@ tagsRoute.get('/friend/:friendshipId', async (c) => {
 tagsRoute.put('/friend/:friendshipId', async (c) => {
   const user = c.get('user');
   const friendshipId = c.req.param('friendshipId');
-  const body = await c.req.json();
-  const tagIds: string[] = body.tag_ids || body.tagIds || [];
+  const body: any = await c.req.json().catch(() => ({}));
+  const tagIds: string[] = [...new Set<string>(body.tag_ids || body.tagIds || [])];
 
-  // Verify user is part of this friendship
   const friendship = await db.queryOne(
     'SELECT id FROM friendships WHERE id = ? AND (user_a = ? OR user_b = ?)',
-    friendshipId, user.id, user.id
+    friendshipId,
+    user.id,
+    user.id
   );
   if (!friendship) {
     return c.json({ error: '好友关系不存在或无权操作' }, 403);
@@ -119,12 +150,13 @@ tagsRoute.put('/friend/:friendshipId', async (c) => {
   await db.transaction(async (tx) => {
     await tx.run('DELETE FROM friend_tags WHERE friend_id = ? AND user_id = ?', friendshipId, user.id);
     for (const tagId of tagIds) {
-      // Verify the tag belongs to the current user
       const ownTag = await tx.queryOne('SELECT id FROM user_tags WHERE id = ? AND user_id = ?', tagId, user.id);
       if (ownTag) {
         await tx.run(
           'INSERT INTO friend_tags (tag_id, friend_id, user_id) VALUES (?, ?, ?)',
-          tagId, friendshipId, user.id
+          tagId,
+          friendshipId,
+          user.id
         );
       }
     }
@@ -138,7 +170,6 @@ tagsRoute.get('/:id/friends', async (c) => {
   const user = c.get('user');
   const tagId = c.req.param('id');
 
-  // Verify tag belongs to the current user
   const ownTag = await db.queryOne('SELECT id FROM user_tags WHERE id = ? AND user_id = ?', tagId, user.id);
   if (!ownTag) {
     return c.json({ friends: [], data: [] });
@@ -150,7 +181,9 @@ tagsRoute.get('/:id/friends', async (c) => {
      JOIN friendships f ON f.id = ft.friend_id
      JOIN users u ON (u.id = f.user_a OR u.id = f.user_b)
      WHERE ft.tag_id = ? AND ft.user_id = ? AND u.id != ?`,
-    tagId, user.id, user.id
+    tagId,
+    user.id,
+    user.id
   );
 
   return c.json({ friends: rows, data: rows });
@@ -160,10 +193,9 @@ tagsRoute.get('/:id/friends', async (c) => {
 tagsRoute.put('/:id/friends', async (c) => {
   const user = c.get('user');
   const tagId = c.req.param('id');
-  const body = await c.req.json();
-  const userIds: string[] = body.user_ids || body.userIds || [];
+  const body: any = await c.req.json().catch(() => ({}));
+  const userIds: string[] = [...new Set<string>(body.user_ids || body.userIds || [])];
 
-  // Verify tag belongs to the current user
   const ownTag = await db.queryOne('SELECT id FROM user_tags WHERE id = ? AND user_id = ?', tagId, user.id);
   if (!ownTag) {
     return c.json({ error: '标签不存在或无权操作' }, 403);
@@ -176,12 +208,17 @@ tagsRoute.put('/:id/friends', async (c) => {
         `SELECT id FROM friendships
          WHERE ((user_a = ? AND user_b = ?) OR (user_a = ? AND user_b = ?))
          AND status = 'accepted'`,
-        user.id, uid, uid, user.id
+        user.id,
+        uid,
+        uid,
+        user.id
       );
       if (friendship) {
         await tx.run(
           'INSERT INTO friend_tags (tag_id, friend_id, user_id) VALUES (?, ?, ?)',
-          tagId, friendship.id, user.id
+          tagId,
+          friendship.id,
+          user.id
         );
       }
     }
@@ -189,4 +226,3 @@ tagsRoute.put('/:id/friends', async (c) => {
 
   return c.json({ success: true });
 });
-

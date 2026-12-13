@@ -3,12 +3,14 @@ import { getFriends, getReceivedRequests, getSentRequests } from '../lib/api/fri
 import type { FriendWithAlias, FriendRequest } from '../lib/api/friends'
 import { useAuth } from './useAuth'
 
+const matchKey = (prefix: string) => (k: unknown) => Array.isArray(k) && k[0] === prefix
+
 export function useFriends() {
   const { user } = useAuth()
 
   const { data: friends, isLoading: friendsLoading } = useSWR<FriendWithAlias[]>(
-    user ? 'friends' : null,
-    () => getFriends(),
+    user ? ['friends', user.id] : null,
+    () => getFriends()
   )
 
   return {
@@ -21,8 +23,8 @@ export function useReceivedRequests() {
   const { user } = useAuth()
 
   const { data, isLoading } = useSWR<FriendRequest[]>(
-    user ? 'received-requests' : null,
-    () => getReceivedRequests(),
+    user ? ['received-requests', user.id] : null,
+    () => getReceivedRequests()
   )
 
   return {
@@ -35,8 +37,8 @@ export function useSentRequests() {
   const { user } = useAuth()
 
   const { data, isLoading } = useSWR<FriendRequest[]>(
-    user ? 'sent-requests' : null,
-    () => getSentRequests(),
+    user ? ['sent-requests', user.id] : null,
+    () => getSentRequests()
   )
 
   return {
@@ -46,17 +48,24 @@ export function useSentRequests() {
 }
 
 export function mutateFriends() {
-  return mutate('friends')
+  return mutate(matchKey('friends'))
 }
 
 export function mutateReceivedRequests() {
-  return mutate('received-requests')
+  return mutate(matchKey('received-requests'))
 }
 
 export function mutateSentRequests() {
-  return mutate('sent-requests')
+  return mutate(matchKey('sent-requests'))
 }
 
 export function mutateAllFriendData() {
-  return Promise.all([mutateFriends(), mutateReceivedRequests(), mutateSentRequests()])
+  return Promise.all([
+    mutateFriends(),
+    mutateReceivedRequests(),
+    mutateSentRequests(),
+    mutate(matchKey('groups')),
+    mutate(matchKey('tags')),
+    mutate(matchKey('weekly-settlements')),
+  ])
 }

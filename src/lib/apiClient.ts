@@ -1,6 +1,6 @@
 /**
- * Unified API Client for fenyixia DuckDB Backend & OpenAI 5.6luna Service
- * Automatically handles Bearer tokens, JSON serialization, and error normalization.
+ * Unified API Client for fenyixia DuckDB Backend
+ * Automatically handles Bearer tokens, JSON serialization, 401 session expiry cleanup, and asset URLs.
  */
 
 function resolveDefaultApiBase(): string {
@@ -15,34 +15,14 @@ function resolveDefaultApiBase(): string {
   return 'http://localhost:3001';
 }
 
-const API_BASE = resolveDefaultApiBase();
+export const API_BASE = resolveDefaultApiBase();
 
 const TOKEN_KEY = 'fenyixia_auth_token';
 const USER_KEY = 'fenyixia_current_user';
-const OPENAI_TOKEN_KEY = 'openai_oauth_token';
 
-type AuthListener = (user: any | null, event: 'SIGNED_IN' | 'SIGNED_OUT' | 'USER_UPDATED') => void;
+export type AuthEvent = 'SIGNED_IN' | 'SIGNED_OUT' | 'USER_UPDATED';
+type AuthListener = (user: any | null, event: AuthEvent) => void;
 const authListeners = new Set<AuthListener>();
-
-export function getOpenAIToken(): string | null {
-  try {
-    return localStorage.getItem(OPENAI_TOKEN_KEY);
-  } catch {
-    return null;
-  }
-}
-
-export function setOpenAIToken(token: string | null) {
-  try {
-    if (token && token.trim()) {
-      localStorage.setItem(OPENAI_TOKEN_KEY, token.trim());
-    } else {
-      localStorage.removeItem(OPENAI_TOKEN_KEY);
-    }
-  } catch (e) {
-    console.error('Failed to set OpenAI token in localStorage', e);
-  }
-}
 
 export function getAuthToken(): string | null {
   try {
@@ -73,11 +53,11 @@ export function getStoredUser(): any | null {
   }
 }
 
-export function setStoredUser(user: any | null) {
+export function setStoredUser(user: any | null, event: AuthEvent = 'SIGNED_IN') {
   try {
     if (user) {
       localStorage.setItem(USER_KEY, JSON.stringify(user));
-      notifyAuthListeners(user, 'SIGNED_IN');
+      notifyAuthListeners(user, event);
     } else {
       localStorage.removeItem(USER_KEY);
       notifyAuthListeners(null, 'SIGNED_OUT');
@@ -87,6 +67,48 @@ export function setStoredUser(user: any | null) {
   }
 }
 
+export function clearAuthSession() {
+  const hadSession = Boolean(getAuthToken() || getStoredUser());
+  setAuthToken(null);
+  try {
+    localStorage.removeItem(USER_KEY);
+  } catch {}
+  if (hadSession) {
+    notifyAuthListeners(null, 'SIGNED_OUT');
+  }
+}
+
+/**
+ * Resolve uploaded image URLs, attaching authentication token query parameter
+ * for protected `/uploads/proofs/*` and `/uploads/receipts/*` assets.
+ */
+export function resolveUploadUrl(rawUrl?: string | null): string {
+  if (!rawUrl) return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return trimmed;
+
+  const isLocalUpload = trimmed.startsWith('/uploads/');
+  if (!isLocalUpload) return trimmed;
+
+  const isPublicAvatar = trimmed.startsWith('/uploads/avatars/');
+  const basePrefixed =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+    window.location.port === '5173'
+      ? trimmed // Vite dev proxy handles /uploads
+      : trimmed.startsWith('http')
+        ? trimmed
+        : `${API_BASE}${trimmed}`;
+
+  if (isPublicAvatar) return basePrefixed;
+
+  const token = getAuthToken();
+  if (!token) return basePrefixed;
+  const sep = basePrefixed.includes('?') ? '&' : '?';
+  return `${basePrefixed}${sep}token=${encodeURIComponent(token)}`;
+}
+
 export function subscribeAuthChange(listener: AuthListener): () => void {
   authListeners.add(listener);
   return () => {
@@ -94,7 +116,7 @@ export function subscribeAuthChange(listener: AuthListener): () => void {
   };
 }
 
-function notifyAuthListeners(user: any | null, event: 'SIGNED_IN' | 'SIGNED_OUT' | 'USER_UPDATED') {
+function notifyAuthListeners(user: any | null, event: AuthEvent) {
   authListeners.forEach((listener) => {
     try {
       listener(user, event);
@@ -108,10 +130,19 @@ export interface ApiRequestOptions extends RequestInit {
   params?: Record<string, string | number | boolean | undefined>;
 }
 
+const AUTH_EXEMPT_401_PATHS = [
+  '/api/auth/login',
+  '/api/auth/signin',
+  '/api/auth/signup',
+  '/api/auth/change-pin',
+];
+
 export async function request<T = any>(endpoint: string, options: ApiRequestOptions = {}): Promise<T> {
   const token = getAuthToken();
 
-  let url = endpoint.startsWith('http') ? endpoint : `${API_BASE}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
+  let url = endpoint.startsWith('http')
+    ? endpoint
+    : `${API_BASE}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
 
   if (options.params) {
     const searchParams = new URLSearchParams();
@@ -134,7 +165,6 @@ export async function request<T = any>(endpoint: string, options: ApiRequestOpti
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  // Auto-detect JSON payload
   let body = options.body;
   if (body && typeof body === 'object' && !(body instanceof FormData) && !(body instanceof Blob)) {
     headers['Content-Type'] = 'application/json';
@@ -160,6 +190,13 @@ export async function request<T = any>(endpoint: string, options: ApiRequestOpti
         // use default
       }
     }
+
+    // Automatically purge expired/invalid JWT sessions on 401 so ProtectedRoute redirects cleanly to /login
+    const isExemptAuthEndpoint = AUTH_EXEMPT_401_PATHS.some((p) => endpoint.includes(p));
+    if (res.status === 401 && !isExemptAuthEndpoint) {
+      clearAuthSession();
+    }
+
     const err = new Error(errorMessage) as any;
     err.status = res.status;
     throw err;

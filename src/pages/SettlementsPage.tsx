@@ -13,7 +13,8 @@ import {
   SettlementCycleBillsResponse,
 } from '../lib/api/settlements';
 import { useToast } from '../contexts/ToastContext';
-import { fmtMoney } from '../lib/utils';
+import { fmtMoney, fmtISODate } from '../lib/utils';
+import { resolveUploadUrl } from '../lib/apiClient';
 import BottomNav from '../components/Layout/BottomNav';
 import BottomSheet from '../components/shared/BottomSheet';
 import ImageViewer from '../components/shared/ImageViewer';
@@ -182,6 +183,9 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
 
   // Open Proof Upload Sheet
   const handleOpenConfirmSheet = (cycle: SettlementCycle) => {
+    if (proofPreviewUrl && proofPreviewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(proofPreviewUrl);
+    }
     setCycleToConfirm(cycle);
     setProofFile(null);
     setProofPreviewUrl(null);
@@ -202,7 +206,10 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
           const file = item.getAsFile();
           if (file) {
             setProofFile(file);
-            setProofPreviewUrl(URL.createObjectURL(file));
+            setProofPreviewUrl((prev) => {
+              if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+              return URL.createObjectURL(file);
+            });
             showToast('已从剪贴板粘贴截图！');
             break;
           }
@@ -218,31 +225,43 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
     const file = e.target.files?.[0];
     if (file) {
       setProofFile(file);
-      setProofPreviewUrl(URL.createObjectURL(file));
+      setProofPreviewUrl((prev) => {
+        if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+        return URL.createObjectURL(file);
+      });
     }
+    e.target.value = '';
   };
 
-  // Confirm settlement with uploaded proof
+  // Confirm settlement with uploaded proof (or direct mutual-offset when net_amount === 0)
   const handleSubmitConfirmWithProof = async () => {
     if (!cycleToConfirm) return;
-    if (!proofFile) {
+    const isZeroNet = Math.abs(cycleToConfirm.net_amount || 0) < 0.01;
+    if (!isZeroNet && !proofFile) {
       showToast('请先选择或粘贴付款凭证截图');
       return;
     }
 
     setIsSubmittingProof(true);
     try {
-      // 1. Upload proof image
-      const uploadRes = await uploadProofImage(proofFile);
-      if (!uploadRes.url) {
-        throw new Error('凭证图片上传失败');
+      let uploadedUrl = '';
+      if (proofFile) {
+        const uploadRes = await uploadProofImage(proofFile);
+        if (!uploadRes.url) {
+          throw new Error('凭证图片上传失败');
+        }
+        uploadedUrl = uploadRes.url;
       }
 
-      // 2. Confirm settlement cycle with proof URL
-      const confirmRes = await confirmCycle(cycleToConfirm.id, uploadRes.url, proofNote);
+      const finalNote = proofNote.trim() || (isZeroNet && !uploadedUrl ? '双方代付互抵两清' : '');
+      const confirmRes = await confirmCycle(cycleToConfirm.id, uploadedUrl, finalNote);
       showToast(`清账成功！已结清 ${confirmRes.cleared_bills_count} 笔账单`);
 
-      // 3. Reset states & close sheets
+      if (proofPreviewUrl && proofPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(proofPreviewUrl);
+      }
+      setProofPreviewUrl(null);
+      setProofFile(null);
       setCycleToConfirm(null);
       setSelectedCycle(null);
       await refresh();
@@ -484,10 +503,10 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                           }}
                         >
                           {isOwedToMe
-                            ? `+¥${fmtMoney(cycle.net_amount)}`
+                            ? `+${fmtMoney(cycle.net_amount)}`
                             : iOweThem
-                            ? `-¥${fmtMoney(Math.abs(cycle.net_amount))}`
-                            : '¥0.00'}
+                            ? `-${fmtMoney(Math.abs(cycle.net_amount))}`
+                            : 'CA$ 0'}
                         </div>
                       </div>
 
@@ -531,7 +550,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                           gap: 6,
                         }}
                       >
-                        <span>📸 上传凭证结清</span>
+                        <span>{Math.abs(cycle.net_amount) < 0.01 ? '⚖️ 互抵免凭证结清' : '📸 上传凭证结清'}</span>
                       </button>
 
                       <button
@@ -643,7 +662,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                         }}
                       >
                         <img
-                          src={c.proof_image_url}
+                          src={resolveUploadUrl(c.proof_image_url)}
                           alt="凭证缩略图"
                           style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
                         />
@@ -702,14 +721,14 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                   <div>
                     <div style={{ fontSize: 11, color: 'var(--label3)' }}>Ta 需付我</div>
                     <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--green)', marginTop: 2 }}>
-                      ¥{fmtMoney(previewData.they_owe_me)}
+                      {fmtMoney(previewData.they_owe_me)}
                     </div>
                   </div>
                   <div style={{ width: 1, background: 'var(--sep)' }} />
                   <div>
                     <div style={{ fontSize: 11, color: 'var(--label3)' }}>我需付 Ta</div>
                     <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--orange)', marginTop: 2 }}>
-                      ¥{fmtMoney(previewData.i_owe_them)}
+                      {fmtMoney(previewData.i_owe_them)}
                     </div>
                   </div>
                   <div style={{ width: 1, background: 'var(--sep)' }} />
@@ -724,8 +743,8 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                       }}
                     >
                       {previewData.net_amount >= 0
-                        ? `+¥${fmtMoney(previewData.net_amount)}`
-                        : `-¥${fmtMoney(Math.abs(previewData.net_amount))}`}
+                        ? `+${fmtMoney(previewData.net_amount)}`
+                        : `-${fmtMoney(Math.abs(previewData.net_amount))}`}
                     </div>
                   </div>
                 </div>
@@ -791,7 +810,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                             )}
                           </div>
                           <div style={{ fontSize: 11, color: 'var(--label3)', marginTop: 2 }}>
-                            {b.date} · 总额 ¥{fmtMoney(b.total_amount)}
+                            {fmtISODate(b.date)} · 总额 {fmtMoney(b.total_amount)}
                           </div>
                         </div>
                       </div>
@@ -805,7 +824,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                             fontVariantNumeric: 'tabular-nums',
                           }}
                         >
-                          {b.i_am_payer ? `+¥${fmtMoney(b.pending_amount)}` : `-¥${fmtMoney(b.pending_amount)}`}
+                          {b.i_am_payer ? `+${fmtMoney(b.pending_amount)}` : `-${fmtMoney(b.pending_amount)}`}
                         </div>
                         <div style={{ fontSize: 10, color: 'var(--label3)', marginTop: 1 }}>
                           {b.i_am_payer ? '对方待付' : '你待付'} · 详情 ›
@@ -832,7 +851,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                       marginTop: 6,
                     }}
                   >
-                    📸 上传凭证并结清全部共同账目
+                    {Math.abs(selectedCycle.net_amount) < 0.01 ? '⚖️ 互抵免凭证结清全部共同账目' : '📸 上传凭证并结清全部共同账目'}
                   </button>
                 )}
               </>
@@ -858,7 +877,9 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
               }}
             >
               <div style={{ fontSize: 12, color: 'var(--label3)' }}>
-                {cycleToConfirm && cycleToConfirm.net_amount < 0
+                {cycleToConfirm && Math.abs(cycleToConfirm.net_amount) < 0.01
+                  ? `与 ${cycleToConfirm.other_user.name} 双向代付完全互抵`
+                  : cycleToConfirm && cycleToConfirm.net_amount < 0
                   ? `向 ${cycleToConfirm.other_user.name} 转账金额`
                   : `收到来自 ${cycleToConfirm?.other_user.name} 的转账`}
               </div>
@@ -870,10 +891,12 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                   marginTop: 4,
                 }}
               >
-                ¥{fmtMoney(Math.abs(cycleToConfirm?.net_amount || 0))}
+                {fmtMoney(Math.abs(cycleToConfirm?.net_amount || 0))}
               </div>
               <div style={{ fontSize: 11, color: 'var(--label2)', marginTop: 4 }}>
-                结清后双方均可查阅凭证图片，关联账单将同步更新为已结清
+                {cycleToConfirm && Math.abs(cycleToConfirm.net_amount) < 0.01
+                  ? '净额为 0，无需上传转账截图即可直接确认结清（也可附可选凭证）'
+                  : '结清后双方均可查阅凭证图片，关联账单将同步更新为已结清'}
               </div>
             </div>
 
@@ -950,10 +973,12 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
               >
                 <div style={{ fontSize: 32, marginBottom: 8 }}>📸</div>
                 <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--label)' }}>
-                  点击选择付款截图，或直接按 Ctrl+V 粘贴
+                  {cycleToConfirm && Math.abs(cycleToConfirm.net_amount) < 0.01
+                    ? '可选：点击附带对账截图，或直接下方确认互抵结清'
+                    : '点击选择付款截图，或直接按 Ctrl+V 粘贴'}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--label3)', marginTop: 4 }}>
-                  支持微信支付、支付宝转账凭证截图 (JPG、PNG，最大 10MB)
+                  支持 Interac e-Transfer、微信、支付宝等转账凭证截图 (JPG/PNG/WebP，最大 10MB)
                 </div>
               </div>
             )}
@@ -965,7 +990,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
               </div>
               <input
                 type="text"
-                placeholder="例如：微信转账 / 现金结清"
+                placeholder="例如：e-Transfer / 微信转账 / 现金结清"
                 value={proofNote}
                 onChange={(e) => setProofNote(e.target.value)}
                 style={{
@@ -985,24 +1010,35 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
             </div>
 
             {/* Submit Button */}
-            <button
-              disabled={!proofFile || isSubmittingProof}
-              onClick={handleSubmitConfirmWithProof}
-              style={{
-                width: '100%',
-                padding: '13px 0',
-                borderRadius: 14,
-                border: 'none',
-                background: proofFile ? 'var(--blue)' : 'var(--bg3)',
-                color: proofFile ? '#fff' : 'var(--label3)',
-                fontSize: 15,
-                fontWeight: 600,
-                cursor: proofFile && !isSubmittingProof ? 'pointer' : 'not-allowed',
-                opacity: isSubmittingProof ? 0.7 : 1,
-              }}
-            >
-              {isSubmittingProof ? '正在上传凭证并结清...' : proofFile ? '确认结清并保存凭证' : '请先上传付款凭证截图'}
-            </button>
+            {(() => {
+              const canSubmit = Boolean(proofFile || (cycleToConfirm && Math.abs(cycleToConfirm.net_amount) < 0.01));
+              return (
+                <button
+                  disabled={!canSubmit || isSubmittingProof}
+                  onClick={handleSubmitConfirmWithProof}
+                  style={{
+                    width: '100%',
+                    padding: '13px 0',
+                    borderRadius: 14,
+                    border: 'none',
+                    background: canSubmit ? 'var(--blue)' : 'var(--bg3)',
+                    color: canSubmit ? '#fff' : 'var(--label3)',
+                    fontSize: 15,
+                    fontWeight: 600,
+                    cursor: canSubmit && !isSubmittingProof ? 'pointer' : 'not-allowed',
+                    opacity: isSubmittingProof ? 0.7 : 1,
+                  }}
+                >
+                  {isSubmittingProof
+                    ? '正在确认结清...'
+                    : proofFile
+                    ? '确认结清并保存凭证'
+                    : canSubmit
+                    ? '⚖️ 确认双方互抵结清'
+                    : '请先上传付款凭证截图'}
+                </button>
+              );
+            })()}
           </div>
         </BottomSheet>
       )}
@@ -1068,7 +1104,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                           👤 我代付 (对方应付)
                         </div>
                         <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--label)', fontVariantNumeric: 'tabular-nums' }}>
-                          ¥{fmtMoney(archiveData.snapshot.user_a_paid_for_b)}
+                          {fmtMoney(archiveData.snapshot.user_a_paid_for_b)}
                         </div>
                       </div>
 
@@ -1077,7 +1113,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                           👤 {archiveData.snapshot.user_b.name} 代付 (我应付)
                         </div>
                         <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--label)', fontVariantNumeric: 'tabular-nums' }}>
-                          ¥{fmtMoney(archiveData.snapshot.user_b_paid_for_a)}
+                          {fmtMoney(archiveData.snapshot.user_b_paid_for_a)}
                         </div>
                       </div>
                     </div>
@@ -1136,7 +1172,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                           fontVariantNumeric: 'tabular-nums',
                         }}
                       >
-                        ¥{fmtMoney(archiveData.snapshot.net_amount)}
+                        {fmtMoney(archiveData.snapshot.net_amount)}
                       </div>
                     </div>
                   </div>
@@ -1216,7 +1252,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                         }}
                       >
                         <img
-                          src={archiveData.cycle.proof_image_url}
+                          src={resolveUploadUrl(archiveData.cycle.proof_image_url)}
                           alt="结清付款凭证缩略图"
                           style={{
                             width: '100%',
@@ -1326,8 +1362,8 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                                   }}
                                 >
                                   {b.advance_payer_id === user?.id
-                                    ? `我代付 ¥${fmtMoney(b.advance_amount)}`
-                                    : `对方代付 ¥${fmtMoney(b.advance_amount)}`}
+                                    ? `我代付 ${fmtMoney(b.advance_amount)}`
+                                    : `对方代付 ${fmtMoney(b.advance_amount)}`}
                                 </span>
                               ) : (
                                 <span style={{ fontSize: 11, color: 'var(--label3)' }}>
@@ -1347,7 +1383,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                               fontVariantNumeric: 'tabular-nums',
                             }}
                           >
-                            ¥{fmtMoney(b.total_amount)}
+                            {fmtMoney(b.total_amount)}
                           </div>
                           <div style={{ fontSize: 10, color: 'var(--blue)', marginTop: 1 }}>
                             追溯明细 ›
@@ -1364,26 +1400,31 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
       )}
 
       {/* ── 3. SplitDetail Modal (Full animated card, dispute, etc.) ── */}
-      {Boolean(activeBillDetail) && (
-        <SplitDetail
-          bill={activeBillDetail!}
-          currentUserId={user?.id || ''}
-          onClose={() => {
-            setActiveBillDetail(null);
-            // Refresh preview if preview was open
-            if (selectedCycle) {
-              handleOpenPreview(selectedCycle);
-            }
-          }}
-          onRefresh={() => {
-            reloadBills();
-            refresh();
-            if (selectedCycle) {
-              handleOpenPreview(selectedCycle);
-            }
-          }}
-        />
-      )}
+      {Boolean(activeBillDetail) && (() => {
+        const latestBill = bills.find((b) => b.id === activeBillDetail!.id);
+        const liveBill = latestBill
+          ? { ...latestBill, _settlement: latestBill._settlement || activeBillDetail!._settlement }
+          : activeBillDetail!;
+        return (
+          <SplitDetail
+            bill={liveBill}
+            currentUserId={user?.id || ''}
+            onClose={() => {
+              setActiveBillDetail(null);
+              if (selectedCycle) {
+                handleOpenPreview(selectedCycle);
+              }
+            }}
+            onRefresh={() => {
+              reloadBills();
+              refresh();
+              if (selectedCycle) {
+                handleOpenPreview(selectedCycle);
+              }
+            }}
+          />
+        );
+      })()}
 
       {/* ── 4. Fullscreen Proof Image Viewer ── */}
       <ImageViewer

@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams, useLocation } from 'react-router-dom'
 import { useAuth } from '../hooks/useAuth'
-import { resendVerification, signInWithGoogle, verifySession } from '../lib/api/auth'
+import { verifySession } from '../lib/api/auth'
 
 const EMOJI_LIST = [
   '🐱', '🐻', '🦊', '🐰', '🐼', '🐨', '🦁', '🐯', '🐸', '🐵',
@@ -16,13 +16,15 @@ const COLOR_LIST = [
 
 type Step =
   | 'welcome' | 'login-email' | 'login-pin'
-  | 'signup-email' | 'signup-pin' | 'verify-email'
+  | 'signup-email' | 'signup-pin'
   | 'setup-welcome' | 'setup-name' | 'setup-emoji'
 
 export default function LoginPage() {
   const { user, profileCompleted, signIn, signUp, signOut, updateProfile } = useAuth()
   const navigate = useNavigate()
+  const location = useLocation()
   const [searchParams] = useSearchParams()
+  const redirectTo = ((location.state as { from?: string } | null)?.from) || '/'
 
   const [step, setStep] = useState<Step>('welcome')
   const [email, setEmail] = useState('')
@@ -45,13 +47,13 @@ export default function LoginPage() {
     }
 
     if (profileCompleted === true) {
-      navigate('/', { replace: true })
+      navigate(redirectTo, { replace: true })
     } else if (profileCompleted === false) {
-      // 已验证但未完善资料 → 验证 session 有效后再进入 setup 流程
+      // 已登录但未完善资料 → 验证 session 有效后再进入 setup 流程
       if (!step.startsWith('setup-')) {
         verifySession().then(valid => {
           if (valid) {
-            setStep('setup-welcome')
+            setStep('setup-name')
           } else {
             signOut()
           }
@@ -59,7 +61,7 @@ export default function LoginPage() {
       }
     }
     // profileCompleted === null → still loading, wait
-  }, [user, profileCompleted, navigate, step, signOut])
+  }, [user, profileCompleted, navigate, redirectTo, step, signOut])
 
   // 邀请链接自动填充邮箱
   useEffect(() => {
@@ -74,7 +76,7 @@ export default function LoginPage() {
     setLoading(true)
     setError('')
     try {
-      await signIn(email, pin)
+      await signIn(email, pin, inviteToken || undefined)
       // navigate handled by useEffect above
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : '登录失败')
@@ -87,23 +89,10 @@ export default function LoginPage() {
     setLoading(true)
     setError('')
     try {
-      await signUp(email, pin)
-      setStep('verify-email')
+      await signUp(email, pin, inviteToken || undefined)
+      setStep('setup-name')
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : '注册失败')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const handleResendVerification = async () => {
-    setLoading(true)
-    setError('')
-    try {
-      await resendVerification(email)
-      setError('验证邮件已重新发送')
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : '发送失败')
     } finally {
       setLoading(false)
     }
@@ -114,7 +103,7 @@ export default function LoginPage() {
     setError('')
     try {
       await updateProfile(name, emoji, color)
-      navigate('/', { replace: true })
+      navigate(redirectTo, { replace: true })
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : '保存失败')
     } finally {
@@ -142,23 +131,11 @@ export default function LoginPage() {
               <button className="ghost-btn" onClick={() => setStep('signup-email')}>
                 注册新账号
               </button>
-              <div style={{
-                display: 'flex', alignItems: 'center', gap: 12, margin: '8px 0 0',
-              }}>
-                <div style={{ flex: 1, height: 1, background: 'var(--border2)' }} />
-                <span style={{ fontSize: 12, color: 'var(--text3)' }}>或</span>
-                <div style={{ flex: 1, height: 1, background: 'var(--border2)' }} />
-              </div>
-              <button
-                className="ghost-btn"
-                style={{ marginTop: 0 }}
-                onClick={async () => {
-                  try { await signInWithGoogle() }
-                  catch (e) { setError(e instanceof Error ? e.message : 'Google 登录失败') }
-                }}
-              >
-                通过 Google 登录
-              </button>
+              {inviteToken && (
+                <div style={{ fontSize: 12, color: 'var(--accent)', textAlign: 'center', marginTop: 8 }}>
+                  🎁 已识别好友邀请链接，注册或登录后将自动建立好友关系
+                </div>
+              )}
               {error && <div className="input-error">{error}</div>}
             </div>
           </div>
@@ -280,37 +257,13 @@ export default function LoginPage() {
           </div>
         )}
 
-        {/* ── Verify Email ── */}
-        {step === 'verify-email' && (
-          <div className="login-step">
-            <div className="step-eyebrow">VERIFY</div>
-            <div className="step-title">验证邮件已发送</div>
-            <div className="step-subtitle">
-              请查收 {email} 的收件箱，点击验证链接完成注册
-            </div>
-            {error && <div className="input-error">{error}</div>}
-            <div className="step-bottom">
-              <button
-                className="primary-btn"
-                disabled={loading}
-                onClick={handleResendVerification}
-              >
-                {loading ? '发送中...' : '重新发送验证邮件'}
-              </button>
-              <button className="ghost-btn" onClick={() => setStep('welcome')}>
-                返回登录
-              </button>
-            </div>
-          </div>
-        )}
-
         {/* ── Setup: Welcome Back ── */}
         {step === 'setup-welcome' && (
           <div className="login-step">
             <div className="step-eyebrow">WELCOME</div>
-            <div className="step-title">欢迎回来！</div>
+            <div className="step-title">欢迎加入！</div>
             <div className="step-subtitle">
-              邮箱验证已完成，接下来完善一下你的资料吧
+              账号已就绪，接下来完善一下你的个人资料吧
             </div>
             <div className="step-bottom">
               <button className="primary-btn" onClick={() => setStep('setup-name')}>

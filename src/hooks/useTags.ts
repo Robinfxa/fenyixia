@@ -7,8 +7,8 @@ export function useTags() {
   const { user } = useAuth()
 
   const { data, isLoading } = useSWR<Tag[]>(
-    user ? 'tags' : null,
-    () => getTags(),
+    user ? ['tags', user.id] : null,
+    () => getTags()
   )
 
   return {
@@ -18,5 +18,5 @@ export function useTags() {
 }
 
 export function mutateTags() {
-  return mutate('tags')
+  return mutate((k) => Array.isArray(k) && k[0] === 'tags')
 }

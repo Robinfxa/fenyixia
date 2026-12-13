@@ -1,4 +1,5 @@
 import '../env.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import duckdb from 'duckdb';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,9 +32,13 @@ class AsyncMutex {
 }
 
 let dbInstance: duckdb.Database | null = null;
-let dbConnection: duckdb.Connection | null = null;
+let writeConnection: duckdb.Connection | null = null;
+let readConnection: duckdb.Connection | null = null;
 let currentDbPath = '';
+let dbReady = false;
+
 const writeMutex = new AsyncMutex();
+const activeContextStorage = new AsyncLocalStorage<DbContext>();
 
 export interface DbContext {
   query<T = any>(sql: string, ...params: any[]): Promise<T[]>;
@@ -50,20 +55,31 @@ export function getDb(): duckdb.Database {
 }
 
 export function getConn(): duckdb.Connection {
-  if (!dbConnection) {
+  if (!writeConnection) {
     throw new Error('Database connection not initialized. Call initDb() first.');
   }
-  return dbConnection;
+  return writeConnection;
+}
+
+export function getReadConn(): duckdb.Connection {
+  if (!readConnection) {
+    throw new Error('Database read connection not initialized. Call initDb() first.');
+  }
+  return readConnection;
 }
 
 export function getDbPath(): string {
   return currentDbPath;
 }
 
+export function isDbReady(): boolean {
+  return dbReady && dbInstance !== null && writeConnection !== null && readConnection !== null;
+}
+
 function createConnContext(conn: duckdb.Connection): DbContext {
   const ctx: DbContext = {
     query: (sql, ...params) => {
-      const cleanParams = params.map(p => p === undefined ? null : p);
+      const cleanParams = params.map((p) => (p === undefined ? null : p));
       return new Promise((resolve, reject) => {
         conn.all(sql, ...cleanParams, (err, res) => {
           if (err) return reject(err);
@@ -76,7 +92,7 @@ function createConnContext(conn: duckdb.Connection): DbContext {
       return rows.length > 0 ? rows[0] : null;
     },
     run: (sql, ...params) => {
-      const cleanParams = params.map(p => p === undefined ? null : p);
+      const cleanParams = params.map((p) => (p === undefined ? null : p));
       return new Promise((resolve, reject) => {
         conn.run(sql, ...cleanParams, (err) => {
           if (err) return reject(err);
@@ -92,8 +108,15 @@ function createConnContext(conn: duckdb.Connection): DbContext {
 }
 
 export async function query<T = any>(sql: string, ...params: any[]): Promise<T[]> {
-  const conn = getConn();
-  const cleanParams = params.map(p => p === undefined ? null : p);
+  // If called inside an active transaction or runExclusive block, route to that connection
+  const activeCtx = activeContextStorage.getStore();
+  if (activeCtx) {
+    return activeCtx.query<T>(sql, ...params);
+  }
+
+  // Otherwise execute on dedicated read connection (MVCC isolated from uncommitted writes)
+  const conn = getReadConn();
+  const cleanParams = params.map((p) => (p === undefined ? null : p));
   return new Promise((resolve, reject) => {
     conn.all(sql, ...cleanParams, (err, res) => {
       if (err) return reject(err);
@@ -108,10 +131,16 @@ export async function queryOne<T = any>(sql: string, ...params: any[]): Promise<
 }
 
 export async function run(sql: string, ...params: any[]): Promise<void> {
+  // Prevent mutex re-entrancy deadlock if db.run is accidentally called inside db.transaction
+  const activeCtx = activeContextStorage.getStore();
+  if (activeCtx) {
+    return activeCtx.run(sql, ...params);
+  }
+
   const unlock = await writeMutex.acquire();
   try {
     const conn = getConn();
-    const cleanParams = params.map(p => p === undefined ? null : p);
+    const cleanParams = params.map((p) => (p === undefined ? null : p));
     await new Promise<void>((resolve, reject) => {
       conn.run(sql, ...cleanParams, (err) => {
         if (err) return reject(err);
@@ -124,15 +153,25 @@ export async function run(sql: string, ...params: any[]): Promise<void> {
 }
 
 export async function runExclusive<T>(fn: (ctx: DbContext) => Promise<T>): Promise<T> {
+  const activeCtx = activeContextStorage.getStore();
+  if (activeCtx) {
+    return fn(activeCtx);
+  }
+
   const unlock = await writeMutex.acquire();
+  const ctx = createConnContext(getConn());
   try {
-    return await fn(createConnContext(getConn()));
+    return await activeContextStorage.run(ctx, () => fn(ctx));
   } finally {
     unlock();
   }
 }
 
 export async function transaction<T>(fn: (tx: DbContext) => Promise<T>): Promise<T> {
+  if (activeContextStorage.getStore()) {
+    throw new Error('Nested transactions not supported');
+  }
+
   const unlock = await writeMutex.acquire();
   const conn = getConn();
   const txContext = createConnContext(conn);
@@ -142,7 +181,7 @@ export async function transaction<T>(fn: (tx: DbContext) => Promise<T>): Promise
       conn.run('BEGIN TRANSACTION', (err) => (err ? reject(err) : resolve()));
     });
 
-    const result = await fn(txContext);
+    const result = await activeContextStorage.run(txContext, () => fn(txContext));
 
     await new Promise<void>((resolve, reject) => {
       conn.run('COMMIT', (err) => (err ? reject(err) : resolve()));
@@ -166,6 +205,7 @@ export async function transaction<T>(fn: (tx: DbContext) => Promise<T>): Promise
 export async function initDb(dbFilePath?: string): Promise<void> {
   const targetPath = dbFilePath || process.env.DB_PATH || './data/fenyixia.duckdb';
   currentDbPath = targetPath;
+  dbReady = false;
 
   if (targetPath !== ':memory:') {
     const dir = path.dirname(targetPath);
@@ -181,9 +221,10 @@ export async function initDb(dbFilePath?: string): Promise<void> {
       resolve();
     });
   });
-  dbConnection = dbInstance!.connect();
+  writeConnection = dbInstance!.connect();
+  readConnection = dbInstance!.connect();
 
-  // Execute schema DDL statements
+  // Execute schema DDL statements on writeConnection
   const statements = SCHEMA_SQL.split(';')
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
@@ -192,8 +233,7 @@ export async function initDb(dbFilePath?: string): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       getConn().run(stmt, (err) => {
         if (err) {
-          // If index fails because column does not yet exist on existing db, defer to migration
-          if (stmt.toUpperCase().startsWith('CREATE INDEX')) {
+          if (stmt.toUpperCase().startsWith('CREATE INDEX') || stmt.toUpperCase().startsWith('CREATE UNIQUE INDEX')) {
             console.warn(`Index creation deferred: ${stmt}`);
             return resolve();
           }
@@ -205,11 +245,10 @@ export async function initDb(dbFilePath?: string): Promise<void> {
     });
   }
 
-  // Schema migration for existing databases: ensure avatar_url column exists safely
+  // Schema migration 1: users.avatar_url
   try {
     const cols = await query<{ name: string }>("PRAGMA table_info('users')");
-    const hasAvatar = cols.some((c) => c.name === 'avatar_url');
-    if (!hasAvatar) {
+    if (!cols.some((c) => c.name === 'avatar_url')) {
       await run('ALTER TABLE users ADD COLUMN avatar_url VARCHAR');
       await run('CHECKPOINT;');
     }
@@ -217,11 +256,10 @@ export async function initDb(dbFilePath?: string): Promise<void> {
     console.warn('Column check/alter skipped:', err);
   }
 
-  // Schema migration for api_tokens: ensure last_used_at column exists
+  // Schema migration 2: api_tokens.last_used_at
   try {
     const tokenCols = await query<{ name: string }>("PRAGMA table_info('api_tokens')");
-    const hasLastUsed = tokenCols.some((c) => c.name === 'last_used_at');
-    if (!hasLastUsed) {
+    if (!tokenCols.some((c) => c.name === 'last_used_at')) {
       await run('ALTER TABLE api_tokens ADD COLUMN last_used_at TIMESTAMP');
       await run('CHECKPOINT;');
     }
@@ -229,7 +267,43 @@ export async function initDb(dbFilePath?: string): Promise<void> {
     console.warn('api_tokens column check/alter skipped:', err);
   }
 
-  // Schema migration for settlement_cycles: ensure proof columns exist
+  // Schema migration 3: invitations.status
+  try {
+    const invCols = await query<{ name: string }>("PRAGMA table_info('invitations')");
+    if (invCols.length > 0 && !invCols.some((c) => c.name === 'status')) {
+      await run("ALTER TABLE invitations ADD COLUMN status VARCHAR DEFAULT 'pending'");
+      await run('CHECKPOINT;');
+    }
+  } catch (err) {
+    console.warn('invitations status column migration skipped:', err);
+  }
+
+  // Schema migration 4: bill_items.qty INTEGER -> DECIMAL(10,3)
+  try {
+    const itemCols = await query<{ name: string; type: string }>("PRAGMA table_info('bill_items')");
+    const qtyCol = itemCols.find((c) => c.name === 'qty');
+    if (qtyCol && qtyCol.type.toUpperCase() === 'INTEGER') {
+      await run('ALTER TABLE bill_items ALTER COLUMN qty SET DATA TYPE DECIMAL(10,3)');
+      await run('CHECKPOINT;');
+    }
+  } catch (err) {
+    console.warn('bill_items.qty decimal migration skipped:', err);
+  }
+
+  // Schema migration 5: deduplicate friendships & ensure unique pair index
+  try {
+    await run(`
+      DELETE FROM friendships
+      WHERE id NOT IN (
+        SELECT MIN(id) FROM friendships GROUP BY user_a, user_b
+      )
+    `);
+    await run('CREATE UNIQUE INDEX IF NOT EXISTS idx_friendships_pair ON friendships(user_a, user_b)');
+  } catch (err) {
+    console.warn('friendships unique index migration skipped:', err);
+  }
+
+  // Schema migration 6: settlement_cycles proof & snapshot columns
   try {
     const scCols = await query<{ name: string }>("PRAGMA table_info('settlement_cycles')");
     if (scCols.length > 0) {
@@ -251,7 +325,7 @@ export async function initDb(dbFilePath?: string): Promise<void> {
     console.warn('settlement_cycles column check/alter skipped:', err);
   }
 
-  // Schema migration for bills: ensure settlement_cycle_id exists & backfill history
+  // Schema migration 7: bills.settlement_cycle_id & backfill
   try {
     const billCols = await query<{ name: string }>("PRAGMA table_info('bills')");
     if (billCols.length > 0 && !billCols.some((c) => c.name === 'settlement_cycle_id')) {
@@ -259,7 +333,6 @@ export async function initDb(dbFilePath?: string): Promise<void> {
       await run('CHECKPOINT;');
     }
 
-    // Historical backfill: associate confirmed settlement cycles with their bills
     const confirmedCycles = await query<{ id: string; settled_bill_ids: string }>(
       "SELECT id, settled_bill_ids FROM settlement_cycles WHERE status = 'confirmed' AND settled_bill_ids IS NOT NULL"
     );
@@ -274,7 +347,6 @@ export async function initDb(dbFilePath?: string): Promise<void> {
       } catch {}
     }
 
-    // Ensure index exists after migration
     try {
       await run('CREATE INDEX IF NOT EXISTS idx_bills_settlement_cycle ON bills(settlement_cycle_id)');
     } catch {}
@@ -283,10 +355,9 @@ export async function initDb(dbFilePath?: string): Promise<void> {
   }
 
   // Seed default admin user ONLY if not already present — never overwrite existing credentials
-  const adminEmail = process.env.ADMIN_EMAIL || 'robinfxa@gmail.com';
-  const existingAdmin = await queryOne('SELECT id FROM users WHERE email = ?', adminEmail);
+  const adminEmail = (process.env.ADMIN_EMAIL || 'robinfxa@gmail.com').trim().toLowerCase();
+  const existingAdmin = await queryOne('SELECT id FROM users WHERE lower(email) = ?', adminEmail);
   if (!existingAdmin) {
-    // PBKDF2 sha256 hash of '123432' with 'fenyixia_salt_secure'
     const adminPinHash = 'd99f19ab39ac5e0931a4abf7f995f3a82c0d4a922f1113209c5d5ba6f49dc596';
     const adminId = '00000000-0000-0000-0000-000000000001';
     await run(
@@ -306,23 +377,25 @@ export async function initDb(dbFilePath?: string): Promise<void> {
     console.log(`Admin user (${adminEmail}) already exists, credentials untouched.`);
   }
 
-  // Checkpoint to merge WAL into main database file to prevent WAL replay assertion bugs
   try {
     await run('CHECKPOINT;');
   } catch (err) {
     console.warn('Initial checkpoint skipped:', err);
   }
 
-  console.log('DuckDB initialized successfully with all tables.');
+  dbReady = true;
+  console.log('DuckDB initialized successfully with dual-connection MVCC isolation.');
 }
 
 export async function closeDb(): Promise<void> {
-  if (dbConnection) {
+  dbReady = false;
+  if (writeConnection) {
     try {
       await run('CHECKPOINT;');
     } catch {}
-    dbConnection = null;
+    writeConnection = null;
   }
+  readConnection = null;
   if (dbInstance) {
     await new Promise<void>((resolve) => {
       dbInstance!.close(() => resolve());
@@ -336,5 +409,5 @@ export const db: DbContext = {
   query,
   queryOne,
   run,
-  transaction
+  transaction,
 };

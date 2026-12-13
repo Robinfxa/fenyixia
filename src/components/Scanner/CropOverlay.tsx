@@ -4,6 +4,7 @@ interface CropOverlayProps {
   image: HTMLImageElement
   onCropped: (blob: Blob) => void
   onSkip: () => void
+  onCancel?: () => void
 }
 
 type Corner = [number, number]
@@ -70,7 +71,7 @@ function detectReceiptCorners(img: HTMLImageElement): Corner[] {
   ]
 }
 
-export default function CropOverlay({ image, onCropped, onSkip }: CropOverlayProps) {
+export default function CropOverlay({ image, onCropped, onSkip, onCancel }: CropOverlayProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const areaRef = useRef<HTMLDivElement>(null)
   const [corners, setCorners] = useState<Corner[]>([])
@@ -231,7 +232,7 @@ export default function CropOverlay({ image, onCropped, onSkip }: CropOverlayPro
   return (
     <div className="scanner-crop-overlay">
       <div className="scanner-crop-topbar">
-        <button className="scanner-crop-back" onClick={onSkip}>✕</button>
+        <button type="button" className="scanner-crop-back" onClick={onCancel || onSkip} aria-label="取消重选">✕</button>
         <span>调整裁剪区域</span>
         <div />
       </div>
@@ -241,12 +242,13 @@ export default function CropOverlay({ image, onCropped, onSkip }: CropOverlayPro
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
           style={{ touchAction: 'none' }}
         />
       </div>
       <div className="scanner-crop-actions">
-        <button className="scanner-btn-secondary" onClick={onSkip}>跳过裁剪</button>
-        <button className="scanner-btn-primary" onClick={confirmCrop}>✂️ 裁剪并继续</button>
+        <button type="button" className="scanner-btn-secondary" onClick={onSkip}>使用原图</button>
+        <button type="button" className="scanner-btn-primary" onClick={confirmCrop}>✂️ 裁剪并继续</button>
       </div>
     </div>
   )

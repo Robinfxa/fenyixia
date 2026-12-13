@@ -7,8 +7,8 @@ export function useGroups() {
   const { user } = useAuth()
 
   const { data, isLoading } = useSWR<Group[]>(
-    user ? 'groups' : null,
-    () => getGroups(),
+    user ? ['groups', user.id] : null,
+    () => getGroups()
   )
 
   return {
@@ -18,5 +18,5 @@ export function useGroups() {
 }
 
 export function mutateGroups() {
-  return mutate('groups')
+  return mutate((k) => Array.isArray(k) && k[0] === 'groups')
 }

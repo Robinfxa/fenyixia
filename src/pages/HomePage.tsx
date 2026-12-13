@@ -11,7 +11,7 @@ import SplitDetail from '../components/SplitDetail/SplitDetail'
 import BillListView from '../components/BillListView/BillListView'
 import BottomNav from '../components/Layout/BottomNav'
 import { useDebugConfig } from '../contexts/DebugContext'
-import type { Bill } from '../lib/types'
+import { getMemberBillShare, isMemberPaidOnBill } from '../lib/utils'
 import BillFilterSheet, {
   type BillFilterOptions,
   DEFAULT_FILTER_OPTIONS,
@@ -30,9 +30,14 @@ export default function HomePage({ onAddClick }: HomePageProps) {
   const { friends } = useFriends()
   const { cycles: settlementCycles } = useSettlements()
   const { config } = useDebugConfig()
-  const [selectedBill, setSelectedBill] = useState<Bill | null>(null)
+  const [selectedBillId, setSelectedBillId] = useState<string | null>(null)
   const [dataFilter, setDataFilter] = useState<'all' | 'mine' | 'collect'>('all')
   const [displayMode, setDisplayMode] = useState<'carousel' | 'list'>('carousel')
+
+  const selectedBill = useMemo(
+    () => (selectedBillId ? bills.find(b => b.id === selectedBillId) || null : null),
+    [bills, selectedBillId]
+  )
 
   // Pending and overdue settlements
   const pendingSettlementCount = useMemo(() => {
@@ -50,9 +55,8 @@ export default function HomePage({ onAddClick }: HomePageProps) {
     if (!user) return []
     return bills.filter(b => {
       if (b.settled || b.payer_id === user.id) return false
-      if (!b.items.some(item => item.members.some(m => m.id === user.id))) return false
-      if (b._hasMeProof) return false
-      if (b._manualPaidUserIds?.has(user.id)) return false
+      if (getMemberBillShare(b, user.id) <= 0) return false
+      if (isMemberPaidOnBill(b, user.id, user.id)) return false
       return true
     })
   }, [bills, user])
@@ -61,10 +65,8 @@ export default function HomePage({ onAddClick }: HomePageProps) {
     if (!user) return []
     return bills.filter(b => {
       if (b.settled || b.payer_id !== user.id) return false
-      const proofIds = b._proofUserIds || new Set<string>()
-      const manualIds = b._manualPaidUserIds || new Set<string>()
       return (b.members || []).some(
-        m => m.id !== user.id && !proofIds.has(m.id) && !manualIds.has(m.id)
+        m => m.id !== user.id && getMemberBillShare(b, m.id) > 0 && !isMemberPaidOnBill(b, m.id, user.id)
       )
     })
   }, [bills, user])
@@ -103,6 +105,7 @@ export default function HomePage({ onAddClick }: HomePageProps) {
     // Members
     if (filterOptions.memberIds.length > 0) {
       const names = filterOptions.memberIds.map(id => {
+        if (user && id === user.id) return '我自己'
         const f = friends.find(fr => fr.id === id)
         return f ? (f.alias || f.name) : '成员'
       }).slice(0, 2).join(', ')
@@ -115,11 +118,11 @@ export default function HomePage({ onAddClick }: HomePageProps) {
       const typeLabel = filterOptions.amountType === 'my_share' ? '个人' : '总额'
       let aLabel = `💰 ${typeLabel} `
       if (filterOptions.minAmount !== '' && filterOptions.maxAmount !== '') {
-        aLabel += `¥${filterOptions.minAmount}~¥${filterOptions.maxAmount}`
+        aLabel += `CA$${filterOptions.minAmount}~CA$${filterOptions.maxAmount}`
       } else if (filterOptions.minAmount !== '') {
-        aLabel += `> ¥${filterOptions.minAmount}`
+        aLabel += `> CA$${filterOptions.minAmount}`
       } else {
-        aLabel += `< ¥${filterOptions.maxAmount}`
+        aLabel += `< CA$${filterOptions.maxAmount}`
       }
       chips.push({ key: 'amount', label: aLabel, onRemove: () => setFilterOptions(o => ({ ...o, minAmount: '', maxAmount: '' })) })
     }
@@ -132,7 +135,7 @@ export default function HomePage({ onAddClick }: HomePageProps) {
     }
 
     return chips
-  }, [filterOptions, friends])
+  }, [filterOptions, friends, user])
 
   if (!user) return null
 
@@ -192,7 +195,7 @@ export default function HomePage({ onAddClick }: HomePageProps) {
         <BillListView
           bills={displayBills}
           showMyShare={dataFilter === 'mine'}
-          onSelectBill={setSelectedBill}
+          onSelectBill={b => setSelectedBillId(b.id)}
         />
       )
     }
@@ -201,7 +204,7 @@ export default function HomePage({ onAddClick }: HomePageProps) {
       <BillCardCarousel
         bills={displayBills}
         currentUserId={user.id}
-        onSelectBill={setSelectedBill}
+        onSelectBill={b => setSelectedBillId(b.id)}
       />
     )
   }
@@ -340,8 +343,11 @@ export default function HomePage({ onAddClick }: HomePageProps) {
       {showFilterSheet && (
         <BillFilterSheet
           options={filterOptions}
+          baseBills={baseBills}
           friends={friends}
           currentUserId={user.id}
+          currentUserName={user.name}
+          currentUserEmoji={user.emoji}
           matchingCount={displayBills.length}
           onClose={() => setShowFilterSheet(false)}
           onApply={newOpts => setFilterOptions(newOpts)}
@@ -353,7 +359,7 @@ export default function HomePage({ onAddClick }: HomePageProps) {
         <SplitDetail
           bill={selectedBill}
           currentUserId={user.id}
-          onClose={() => setSelectedBill(null)}
+          onClose={() => setSelectedBillId(null)}
           onRefresh={reload}
         />
       )}

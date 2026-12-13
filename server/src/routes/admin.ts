@@ -1,13 +1,42 @@
 import { Hono } from 'hono';
 import { db } from '../db/index.js';
-import { authMiddleware } from '../middleware/auth.js';
-import { getSystemOpenAiConfig, normalizeModelName, callOpenAiApi } from '../ai/openai.js';
+import { authMiddleware, requireSessionAuth } from '../middleware/auth.js';
+import {
+  getSystemOpenAiConfig,
+  normalizeModelName,
+  callOpenAiApi,
+  validateSafeBaseUrl,
+} from '../ai/openai.js';
 import { requestCodexDeviceCode, pollCodexDeviceToken } from '../ai/codexAuth.js';
 import { syncCodexAuthFromDb, callCodex } from '../ai/codex.js';
 import { getBackupConfig, listBackups, runDatabaseBackup } from '../db/backup.js';
 import { AppEnv } from '../types.js';
 
-export const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'robinfxa@gmail.com';
+export const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'robinfxa@gmail.com').trim();
+
+const SUB_ADMIN_ALLOWED_PATHS = new Set([
+  '/api/admin/role',
+  '/api/admin/openai-config',
+  '/api/admin/openai-test',
+  '/api/admin/codex/device-code',
+  '/api/admin/codex/poll-token',
+  '/api/admin/token-stats',
+]);
+
+function maskEmail(email: string): string {
+  const [local, domain] = String(email || '').split('@');
+  if (!domain) return '***';
+  const prefix = local.length <= 2 ? local[0] || '*' : local.slice(0, 2);
+  return `${prefix}***@${domain}`;
+}
+
+export function getSafeDetectedApiUrl(c: any): string {
+  const rawProto = c.req.header('x-forwarded-proto') || 'http';
+  const proto = rawProto === 'https' ? 'https' : 'http';
+  const rawHost = (c.req.header('host') || 'localhost:3001').trim();
+  const safeHost = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) ? rawHost : 'localhost:3001';
+  return `${proto}://${safeHost}/api`;
+}
 
 export async function getSubAdminEmails(): Promise<string[]> {
   const envSubAdmins = (process.env.SUB_ADMIN_EMAILS || '')
@@ -23,7 +52,10 @@ export async function getSubAdminEmails(): Promise<string[]> {
     try {
       dbSubAdmins = JSON.parse(row.value);
     } catch {
-      dbSubAdmins = row.value.split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
+      dbSubAdmins = row.value
+        .split(',')
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean);
     }
   }
 
@@ -52,42 +84,14 @@ export async function getAdminRole(email?: string): Promise<'super_admin' | 'sub
 
 export const adminRoute = new Hono<AppEnv>();
 adminRoute.use('*', authMiddleware);
+adminRoute.use('*', requireSessionAuth);
 
-// Admin-only guardrail middleware with sub-admin role differentiation
-adminRoute.use('*', async (c, next) => {
+// GET /api/admin/role - Check current user's admin role (returns 200 with role: null for regular users to avoid 403 console noise)
+adminRoute.get('/role', async (c) => {
   const user = c.get('user');
   if (!user) {
     return c.json({ error: '未登录' }, 401);
   }
-  // API tokens cannot access admin endpoints — require interactive session
-  if (c.get('authKind') === 'api_token') {
-    return c.json({ error: '管理接口不允许使用 API Token 访问，请使用浏览器登录' }, 403);
-  }
-
-  const role = await getAdminRole(user.email);
-  if (!role) {
-    return c.json({ error: `未授权：仅管理员可访问管理控制台` }, 403);
-  }
-
-  // Check sub-admin permissions: sub-admins can ONLY access AI/Codex/TokenStats/Role routes
-  const path = c.req.path;
-  const isAiRoute =
-    path.includes('/openai-config') ||
-    path.includes('/codex/') ||
-    path.includes('/openai-test') ||
-    path.includes('/token-stats') ||
-    path.endsWith('/role');
-
-  if (role === 'sub_admin' && !isAiRoute) {
-    return c.json({ error: '权限不足：二级管理员仅可配置与管理 OpenAI 多模态视觉 / Codex 凭证' }, 403);
-  }
-
-  await next();
-});
-
-// GET /api/admin/role - Check current user's admin role
-adminRoute.get('/role', async (c) => {
-  const user = c.get('user');
   const role = await getAdminRole(user.email);
   return c.json({
     role,
@@ -97,11 +101,30 @@ adminRoute.get('/role', async (c) => {
   });
 });
 
+// Strict role-based admin guardrail with exact route allowlist for sub_admin
+adminRoute.use('*', async (c, next) => {
+  const user = c.get('user');
+  if (!user) {
+    return c.json({ error: '未登录' }, 401);
+  }
+
+  const role = await getAdminRole(user.email);
+  if (!role) {
+    return c.json({ error: '未授权：仅管理员可访问管理控制台' }, 403);
+  }
+
+  const normalizedPath = c.req.path.replace(/\/+$/, '') || '/';
+  if (role === 'sub_admin' && !SUB_ADMIN_ALLOWED_PATHS.has(normalizedPath)) {
+    return c.json({ error: '权限不足：二级管理员仅可配置与管理 OpenAI 多模态视觉 / Codex 凭证' }, 403);
+  }
+
+  await next();
+});
+
 // GET /api/admin/sub-admins - List secondary admins (super admin only)
 adminRoute.get('/sub-admins', async (c) => {
   const user = c.get('user');
-  const role = await getAdminRole(user.email);
-  if (role !== 'super_admin') {
+  if ((await getAdminRole(user.email)) !== 'super_admin') {
     return c.json({ error: '仅超级管理员可查看和管理二级管理员' }, 403);
   }
   const subAdmins = await getSubAdminEmails();
@@ -111,13 +134,12 @@ adminRoute.get('/sub-admins', async (c) => {
 // POST /api/admin/sub-admins - Grant secondary admin rights (super admin only)
 adminRoute.post('/sub-admins', async (c) => {
   const user = c.get('user');
-  const role = await getAdminRole(user.email);
-  if (role !== 'super_admin') {
+  if ((await getAdminRole(user.email)) !== 'super_admin') {
     return c.json({ error: '仅超级管理员可添加二级管理员' }, 403);
   }
-  const body = await c.req.json().catch(() => ({}));
+  const body: any = await c.req.json().catch(() => ({}));
   const email = String(body.email || '').trim().toLowerCase();
-  if (!email || !email.includes('@')) {
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return c.json({ error: '请输入有效的邮箱地址' }, 400);
   }
   if (email === ADMIN_EMAIL.toLowerCase()) {
@@ -140,8 +162,7 @@ adminRoute.post('/sub-admins', async (c) => {
 // DELETE /api/admin/sub-admins/:email - Revoke secondary admin rights (super admin only)
 adminRoute.delete('/sub-admins/:email', async (c) => {
   const user = c.get('user');
-  const role = await getAdminRole(user.email);
-  if (role !== 'super_admin') {
+  if ((await getAdminRole(user.email)) !== 'super_admin') {
     return c.json({ error: '仅超级管理员可移除二级管理员' }, 403);
   }
   const targetEmail = decodeURIComponent(c.req.param('email')).trim().toLowerCase();
@@ -156,8 +177,13 @@ adminRoute.delete('/sub-admins/:email', async (c) => {
   });
 });
 
-// GET /api/admin/users
+// GET /api/admin/users (super admin only)
 adminRoute.get('/users', async (c) => {
+  const user = c.get('user');
+  if ((await getAdminRole(user.email)) !== 'super_admin') {
+    return c.json({ error: '仅超级管理员可查看全站用户列表' }, 403);
+  }
+
   const users = await db.query<any>(
     'SELECT id, email, name, emoji, color, created_at FROM users ORDER BY created_at DESC'
   );
@@ -175,7 +201,7 @@ adminRoute.get('/users', async (c) => {
   return c.json({ users: formatted });
 });
 
-// GET /api/admin/email-stats
+// GET /api/admin/email-stats (super admin only)
 adminRoute.get('/email-stats', async (c) => {
   return c.json({
     last_hour: 0,
@@ -184,8 +210,7 @@ adminRoute.get('/email-stats', async (c) => {
   });
 });
 
-// GET /api/admin/token-stats
-adminRoute.get('/token-stats', async (c) => {
+async function queryFormattedTokenStats(maskEmails: boolean) {
   const stats = await db.query<any>(
     `SELECT u.id as user_id, u.name, u.emoji, u.email,
             COUNT(t.id) as calls,
@@ -198,23 +223,36 @@ adminRoute.get('/token-stats', async (c) => {
      ORDER BY calls DESC`
   );
 
-  const formatted = stats.map((s) => ({
-    user_id: s.user_id,
-    name: s.name,
-    emoji: s.emoji,
-    email: s.email,
-    calls: Number(s.calls),
-    input_tokens: Number(s.input_tokens),
-    output_tokens: Number(s.output_tokens),
-    last_at: s.last_at || new Date().toISOString(),
-  }));
+  return stats
+    .filter((s) => !maskEmails || Number(s.calls) > 0)
+    .map((s) => ({
+      user_id: s.user_id,
+      name: s.name,
+      emoji: s.emoji,
+      email: maskEmails ? maskEmail(s.email) : s.email,
+      calls: Number(s.calls),
+      input_tokens: Number(s.input_tokens),
+      output_tokens: Number(s.output_tokens),
+      last_at: s.last_at || new Date().toISOString(),
+    }));
+}
 
+// GET /api/admin/token-stats
+adminRoute.get('/token-stats', async (c) => {
+  const user = c.get('user');
+  const role = await getAdminRole(user.email);
+  const formatted = await queryFormattedTokenStats(role !== 'super_admin');
   return c.json({ stats: formatted });
 });
 
-// POST /api/admin/ops (for compatibility with legacy callAdminOps)
+// POST /api/admin/ops (super admin only, BigInt-safe)
 adminRoute.post('/ops', async (c) => {
-  const body = await c.req.json();
+  const user = c.get('user');
+  if ((await getAdminRole(user.email)) !== 'super_admin') {
+    return c.json({ error: '仅超级管理员可执行运维操作' }, 403);
+  }
+
+  const body: any = await c.req.json().catch(() => ({}));
   const { action, email } = body;
 
   if (action === 'list_users') {
@@ -229,16 +267,7 @@ adminRoute.post('/ops', async (c) => {
   }
 
   if (action === 'get_token_stats') {
-    const stats = await db.query<any>(
-      `SELECT u.id as user_id, u.name, u.emoji, u.email,
-              COUNT(t.id) as calls,
-              COALESCE(SUM(t.input_tokens), 0) as input_tokens,
-              COALESCE(SUM(t.output_tokens), 0) as output_tokens,
-              MAX(t.created_at) as last_at
-       FROM users u
-       LEFT JOIN token_usage t ON t.user_id = u.id
-       GROUP BY u.id, u.name, u.emoji, u.email`
-    );
+    const stats = await queryFormattedTokenStats(false);
     return c.json({ stats });
   }
 
@@ -253,13 +282,13 @@ adminRoute.post('/ops', async (c) => {
 adminRoute.get('/openai-config', async (c) => {
   const sysConfig = await getSystemOpenAiConfig();
   const maskedToken = sysConfig.token
-    ? (sysConfig.token.length > 16
-        ? sysConfig.token.slice(0, 7) + '•'.repeat(16) + sysConfig.token.slice(-4)
-        : '•'.repeat(8))
+    ? sysConfig.token.length > 16
+      ? sysConfig.token.slice(0, 7) + '•'.repeat(16) + sysConfig.token.slice(-4)
+      : '•'.repeat(8)
     : '';
 
   return c.json({
-    configured: Boolean(sysConfig.token),
+    configured: Boolean(sysConfig.token || sysConfig.authMode === 'codex_oauth'),
     source: sysConfig.source,
     auth_mode: sysConfig.authMode,
     account_email: sysConfig.accountEmail || '',
@@ -271,19 +300,26 @@ adminRoute.get('/openai-config', async (c) => {
 
 // POST /api/admin/openai-config
 adminRoute.post('/openai-config', async (c) => {
-  const body = await c.req.json();
+  const body: any = await c.req.json().catch(() => ({}));
   const { token, model = 'gpt-5.6-luna', auth_mode = 'api_key', base_url } = body;
 
-  if (!token || !token.trim()) {
+  if (!token || !String(token).trim()) {
     return c.json({ error: 'Token 不能为空' }, 400);
   }
 
-  const cleanToken = token.trim();
+  const cleanToken = String(token).trim();
   const cleanModel = normalizeModelName(model);
   const cleanMode = auth_mode || 'api_key';
-  const cleanBaseUrl = base_url ? base_url.trim().replace(/\/+$/, '') : '';
+  let cleanBaseUrl = '';
 
-  // Upsert into system_settings
+  if (base_url && String(base_url).trim()) {
+    try {
+      cleanBaseUrl = await validateSafeBaseUrl(String(base_url));
+    } catch (err: any) {
+      return c.json({ error: err.message || '无效的 Base URL' }, 400);
+    }
+  }
+
   await db.run(
     `INSERT OR REPLACE INTO system_settings (key, value, updated_at)
      VALUES ('openai_token', ?, CURRENT_TIMESTAMP)`,
@@ -338,7 +374,7 @@ adminRoute.post('/codex/device-code', async (c) => {
 
 // POST /api/admin/codex/poll-token
 adminRoute.post('/codex/poll-token', async (c) => {
-  const body = await c.req.json().catch(() => ({}));
+  const body: any = await c.req.json().catch(() => ({}));
   const { device_auth_id, user_code } = body;
 
   if (!device_auth_id || !user_code) {
@@ -357,7 +393,6 @@ adminRoute.post('/codex/poll-token', async (c) => {
     }
 
     if (pollResult.status === 'success') {
-      // Save tokens into DuckDB system_settings
       await db.run(
         `INSERT OR REPLACE INTO system_settings (key, value, updated_at)
          VALUES ('openai_token', ?, CURRENT_TIMESTAMP)`,
@@ -393,7 +428,6 @@ adminRoute.post('/codex/poll-token', async (c) => {
         );
       }
 
-      // Default model to gpt-5.6-luna if not already set
       const existingModel = await db.queryOne<{ value: string }>(
         "SELECT value FROM system_settings WHERE key = 'openai_model'"
       );
@@ -404,7 +438,6 @@ adminRoute.post('/codex/poll-token', async (c) => {
         );
       }
 
-      // Sync auth.json so Codex CLI runtime is immediately logged in
       await syncCodexAuthFromDb(true);
 
       return c.json({
@@ -420,17 +453,32 @@ adminRoute.post('/codex/poll-token', async (c) => {
   }
 });
 
-// POST /api/admin/openai-test
+// POST /api/admin/openai-test (prevents credential exfiltration & SSRF)
 adminRoute.post('/openai-test', async (c) => {
-  const body = await c.req.json().catch(() => ({}));
+  const body: any = await c.req.json().catch(() => ({}));
   const sysConfig = await getSystemOpenAiConfig();
-  const token = body.token?.trim() || sysConfig.token;
+  const providedToken = typeof body.token === 'string' ? body.token.trim() : '';
+  const providedBaseUrl = typeof body.base_url === 'string' ? body.base_url.trim().replace(/\/+$/, '') : '';
+  const savedBaseUrl = (sysConfig.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
   const model = normalizeModelName(body.model?.trim() || sysConfig.model);
-  const baseUrl = (body.base_url?.trim() || sysConfig.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
-  const authMode = body.auth_mode || (body.token ? 'api_key' : sysConfig.authMode);
+  const authMode = body.auth_mode || (providedToken ? 'api_key' : sysConfig.authMode);
+
+  // Critical exfiltration defense: never send stored system token to an unsaved custom base_url!
+  if (providedBaseUrl && providedBaseUrl !== savedBaseUrl && !providedToken) {
+    return c.json(
+      {
+        success: false,
+        message: '安全策略：测试自定义 Base URL 时必须同时输入对应的 API Key，禁止携带已保存的系统密钥发往外部新地址',
+      },
+      400
+    );
+  }
+
+  const token = providedToken || sysConfig.token;
+  const targetBaseUrl = providedBaseUrl || savedBaseUrl;
 
   try {
-    if (authMode === 'codex_oauth' && !body.token) {
+    if (authMode === 'codex_oauth' && !providedToken) {
       await syncCodexAuthFromDb();
       const res = await callCodex([{ role: 'user', content: 'Say "OK"' }], model);
       return c.json({
@@ -444,30 +492,48 @@ adminRoute.post('/openai-test', async (c) => {
       return c.json({ error: '未提供或未配置 Token' }, 400);
     }
 
-    const res = await callOpenAiApi([{ role: 'user', content: 'Say "OK"' }], token, model, baseUrl);
+    const validatedBaseUrl = await validateSafeBaseUrl(targetBaseUrl);
+    const res = await callOpenAiApi([{ role: 'user', content: 'Say "OK"' }], token, model, validatedBaseUrl);
     return c.json({
       success: true,
-      message: `OpenAI 兼容接口连接成功！端点: ${baseUrl}，模型: ${model}，响应: ${res.content.slice(0, 100)}`,
+      message: `OpenAI 兼容接口连接成功！端点: ${validatedBaseUrl}，模型: ${model}，响应: ${res.content.slice(0, 100)}`,
       model,
-      base_url: baseUrl,
+      base_url: validatedBaseUrl,
     });
   } catch (err: any) {
-    return c.json({
-      success: false,
-      message: `测试连接失败: ${err.message}`,
-    }, 400);
+    return c.json(
+      {
+        success: false,
+        message: `测试连接失败: ${err.message}`,
+      },
+      400
+    );
   }
 });
 
-// POST /api/admin/clean-db (super admin only)
+// POST /api/admin/clean-db (super admin only, pre-backup + confirmation phrase + ADMIN_EMAIL safe)
 adminRoute.post('/clean-db', async (c) => {
   const user = c.get('user');
-  const role = await getAdminRole(user.email);
-  if (role !== 'super_admin') {
+  if ((await getAdminRole(user.email)) !== 'super_admin') {
     return c.json({ error: '仅超级管理员可执行清空数据库操作' }, 403);
   }
 
-  await db.run("DELETE FROM users WHERE email != 'robinfxa@gmail.com'");
+  const body: any = await c.req.json().catch(() => ({}));
+  if (body.confirm_phrase !== 'CLEAN_DATABASE') {
+    return c.json({ error: '危险操作保护：必须在请求中确认 confirm_phrase: "CLEAN_DATABASE"' }, 400);
+  }
+
+  // Always create a safety backup snapshot before wiping production data
+  let preCleanBackup: string | null = null;
+  try {
+    const bkp = await runDatabaseBackup({ trigger: 'pre-clean-db' });
+    preCleanBackup = bkp.filename;
+  } catch (err) {
+    console.warn('[Admin] Pre-clean backup warning:', err);
+  }
+
+  const adminEmailLower = ADMIN_EMAIL.toLowerCase();
+  await db.run('DELETE FROM users WHERE lower(email) != ?', adminEmailLower);
   await db.run('DELETE FROM bills');
   await db.run('DELETE FROM bill_items');
   await db.run('DELETE FROM bill_item_members');
@@ -485,23 +551,28 @@ adminRoute.post('/clean-db', async (c) => {
   await db.run('DELETE FROM receipt_scans');
   await db.run('DELETE FROM api_tokens');
   await db.run('DELETE FROM token_usage');
+  await db.run('DELETE FROM settlement_cycles');
   await db.run('CHECKPOINT;');
   await db.run('VACUUM;');
 
   return c.json({
     success: true,
-    message: '数据库已清空所有模拟/测试数据并执行 VACUUM，保留管理员 robinfxa@gmail.com',
+    pre_backup: preCleanBackup,
+    message: `数据库已清空业务数据并执行 VACUUM，保留管理员 ${ADMIN_EMAIL}`,
   });
 });
 
 // GET /api/admin/public-url
 adminRoute.get('/public-url', async (c) => {
+  const user = c.get('user');
+  if ((await getAdminRole(user.email)) !== 'super_admin') {
+    return c.json({ error: '仅超级管理员可查看公网地址配置' }, 403);
+  }
+
   const row = await db.queryOne<{ value: string }>(
     "SELECT value FROM system_settings WHERE key = 'public_api_base_url'"
   );
-  const proto = c.req.header('x-forwarded-proto') || 'http';
-  const host = c.req.header('x-forwarded-host') || c.req.header('host') || 'localhost:3001';
-  const detectedUrl = `${proto}://${host}/api`;
+  const detectedUrl = getSafeDetectedApiUrl(c);
 
   return c.json({
     configured_url: row?.value || '',
@@ -514,15 +585,23 @@ adminRoute.get('/public-url', async (c) => {
 // POST /api/admin/public-url (super admin only)
 adminRoute.post('/public-url', async (c) => {
   const user = c.get('user');
-  const role = await getAdminRole(user.email);
-  if (role !== 'super_admin') {
+  if ((await getAdminRole(user.email)) !== 'super_admin') {
     return c.json({ error: '仅超级管理员可配置公网地址' }, 403);
   }
 
-  const body = await c.req.json().catch(() => ({}));
+  const body: any = await c.req.json().catch(() => ({}));
   const rawUrl = body.public_api_base_url !== undefined ? String(body.public_api_base_url).trim() : '';
 
   if (rawUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return c.json({ error: '请输入合法的 http:// 或 https:// URL' }, 400);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return c.json({ error: '仅支持 http:// 或 https:// 协议' }, 400);
+    }
     const cleanUrl = rawUrl.replace(/\/+$/, '');
     await db.run(
       `INSERT OR REPLACE INTO system_settings (key, value, updated_at)
@@ -547,8 +626,7 @@ adminRoute.post('/public-url', async (c) => {
 // GET /api/admin/backups (super admin only)
 adminRoute.get('/backups', async (c) => {
   const user = c.get('user');
-  const role = await getAdminRole(user.email);
-  if (role !== 'super_admin') {
+  if ((await getAdminRole(user.email)) !== 'super_admin') {
     return c.json({ error: '仅超级管理员可查看备份列表' }, 403);
   }
   const cfg = getBackupConfig();
@@ -566,12 +644,9 @@ adminRoute.get('/backups', async (c) => {
 // POST /api/admin/backups/run (super admin only)
 adminRoute.post('/backups/run', async (c) => {
   const user = c.get('user');
-  const role = await getAdminRole(user.email);
-  if (role !== 'super_admin') {
+  if ((await getAdminRole(user.email)) !== 'super_admin') {
     return c.json({ error: '仅超级管理员可执行数据库备份' }, 403);
   }
   const backup = await runDatabaseBackup({ trigger: 'admin-manual' });
   return c.json({ success: true, backup });
 });
-
-

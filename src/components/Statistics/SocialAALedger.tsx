@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import type { FriendLedgerStat } from '../../hooks/useBillStats'
-import { fmtMoney } from '../../lib/utils'
+import { fmtMoney, fmtISODate } from '../../lib/utils'
 
 interface SocialAALedgerProps {
   friends: FriendLedgerStat[]
@@ -271,7 +271,7 @@ export default function SocialAALedger({ friends }: SocialAALedgerProps) {
                             {b.title}
                           </div>
                           <div style={{ fontSize: 10, color: 'var(--label3)' }}>
-                            {b.date} · {b.iPaid ? '我买单' : `${friend.name}买单`}
+                            {fmtISODate(b.date)} · {b.iPaid ? '我买单' : `${friend.name}买单`}
                           </div>
                         </div>
                       </div>
@@ -288,7 +288,7 @@ export default function SocialAALedger({ friends }: SocialAALedgerProps) {
                           fontSize: 10,
                           color: b.isSettled ? 'var(--label3)' : b.iPaid ? 'var(--green)' : 'var(--orange)',
                         }}>
-                          {b.isSettled ? '已结清' : b.iPaid ? `Ta待付 ¥${b.their_share.toFixed(1)}` : `我待付 ¥${b.my_share.toFixed(1)}`}
+                          {b.isSettled ? '已结清' : b.iPaid ? `Ta待付 ${fmtMoney(b.their_share)}` : `我待付 ${fmtMoney(b.my_share)}`}
                         </div>
                       </div>
                     </div>

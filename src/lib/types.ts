@@ -64,6 +64,7 @@ export interface PaymentProof {
   bill_id: string
   user_id: string
   image_url: string
+  note?: string
   created_at: string
   user?: Member | null
 }
@@ -91,7 +92,7 @@ export interface BillDispute {
   challenger?: Member
   reason: string
   suggested_items: DisputeSuggestedItem[]
-  status: 'pending' | 'accepted' | 'rejected'
+  status: 'pending' | 'accepted' | 'rejected' | 'superseded'
   created_at: string
 }
 
@@ -113,6 +114,8 @@ export interface UpdateBillData {
   title: string
   icon: string
   description?: string
+  date?: string
+  color?: string
   items: {
     name: string
     price: number

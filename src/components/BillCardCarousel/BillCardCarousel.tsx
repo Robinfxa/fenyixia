@@ -1,5 +1,5 @@
-import { useState, useRef, useCallback } from 'react'
-import { motion, useMotionValue, useAnimation, type PanInfo } from 'framer-motion'
+import { useState, useRef, useCallback, useEffect } from 'react'
+import { motion, type PanInfo } from 'framer-motion'
 import type { Bill } from '../../lib/types'
 import BillCard from './BillCard'
 
@@ -15,11 +15,16 @@ export default function BillCardCarousel({ bills, currentUserId, onSelectBill }:
   const [curIdx, setCurIdx] = useState(0)
   const [dragOffset, setDragOffset] = useState(0)
   const [isDragging, setIsDragging] = useState(false)
-  const animControls = useAnimation()
-  const dragX = useMotionValue(0)
   const containerRef = useRef<HTMLDivElement>(null)
   const { config: CFG } = useDebugConfig()
   const N = bills.length
+
+  useEffect(() => {
+    if (N > 0 && curIdx >= N) {
+      setCurIdx(N - 1)
+      setDragOffset(0)
+    }
+  }, [N, curIdx])
 
   if (N === 0) {
     return (
@@ -34,7 +39,8 @@ export default function BillCardCarousel({ bills, currentUserId, onSelectBill }:
     )
   }
 
-  const frac = curIdx + dragOffset
+  const safeIdx = Math.min(curIdx, Math.max(0, N - 1))
+  const frac = safeIdx + dragOffset
 
   const getCardStyle = (index: number): React.CSSProperties => {
     const offset = index - frac
@@ -89,14 +95,14 @@ export default function BillCardCarousel({ bills, currentUserId, onSelectBill }:
 
     // Project where the card will land based on current offset + velocity inertia
     const projectedOffset = offset + (velocity * CFG.INERTIA_RATIO) / CFG.STEP
-    const target = Math.round(curIdx + projectedOffset)
+    const target = Math.round(safeIdx + projectedOffset)
 
     snapTo(target)
   }
 
   const handleCardClick = (index: number) => {
     if (isDragging) return
-    if (index === curIdx) {
+    if (index === safeIdx) {
       onSelectBill(bills[index]!)
     } else {
       snapTo(index)
@@ -130,7 +136,7 @@ export default function BillCardCarousel({ bills, currentUserId, onSelectBill }:
         {bills.map((_, i) => (
           <div
             key={i}
-            className={`dot ${i === curIdx ? 'on' : ''}`}
+            className={`dot ${i === safeIdx ? 'on' : ''}`}
             onClick={() => snapTo(i)}
           />
         ))}

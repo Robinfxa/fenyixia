@@ -1,30 +1,34 @@
-import { useState } from 'react'
-import { Routes, Route, Navigate } from 'react-router-dom'
+import { useState, lazy, Suspense } from 'react'
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { SWRConfig } from 'swr'
 import { useAuth } from './hooks/useAuth'
 import { mutateBills } from './hooks/useBills'
 import { ToastProvider } from './contexts/ToastContext'
 import LoginPage from './pages/LoginPage'
 import HomePage from './pages/HomePage'
-import ContactsPage from './pages/ContactsPage'
-import NewFriendsPage from './pages/NewFriendsPage'
-import GroupsPage from './pages/GroupsPage'
-import TagsPage from './pages/TagsPage'
-import SettingsPage from './pages/SettingsPage'
-import StatsPage from './pages/StatsPage'
-import ScanPage from './pages/ScanPage'
-import QuickBillPage from './pages/QuickBillPage'
-import AdminPage from './pages/AdminPage'
-import SettlementsPage from './pages/SettlementsPage'
 import AddBillOverlay from './components/AddBillOverlay/AddBillOverlay'
 import DebugConsole from './components/Debug/DebugConsole'
 
+const ContactsPage = lazy(() => import('./pages/ContactsPage'))
+const NewFriendsPage = lazy(() => import('./pages/NewFriendsPage'))
+const GroupsPage = lazy(() => import('./pages/GroupsPage'))
+const TagsPage = lazy(() => import('./pages/TagsPage'))
+const SettingsPage = lazy(() => import('./pages/SettingsPage'))
+const StatsPage = lazy(() => import('./pages/StatsPage'))
+const ScanPage = lazy(() => import('./pages/ScanPage'))
+const QuickBillPage = lazy(() => import('./pages/QuickBillPage'))
+const AdminPage = lazy(() => import('./pages/AdminPage'))
+const SettlementsPage = lazy(() => import('./pages/SettlementsPage'))
+
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { user, loading, profileCompleted } = useAuth()
+  const location = useLocation()
+  const currentTarget = `${location.pathname}${location.search}`
+
   if (loading) return null
-  if (!user) return <Navigate to="/login" replace />
+  if (!user) return <Navigate to="/login" state={{ from: currentTarget }} replace />
   // 未完善资料 → 重定向到 login 页的 setup 流程
-  if (profileCompleted === false) return <Navigate to="/login" replace />
+  if (profileCompleted === false) return <Navigate to="/login" state={{ from: currentTarget }} replace />
   // 还在检查 profileCompleted 状态
   if (profileCompleted === null) return null
 
@@ -38,6 +42,13 @@ export default function App() {
   return (
     <SWRConfig value={{ revalidateOnFocus: true, dedupingInterval: 5000 }}>
     <ToastProvider>
+      <Suspense
+        fallback={
+          <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--label3)', fontSize: 14 }}>
+            加载中...
+          </div>
+        }
+      >
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route
@@ -131,11 +142,14 @@ export default function App() {
           }
         />
       </Routes>
-      <AddBillOverlay
-        show={showAddOptions}
-        onClose={() => setShowAddOptions(false)}
-        onCreated={() => { setShowAddOptions(false); mutateBills() }}
-      />
+      </Suspense>
+      {showAddOptions && (
+        <AddBillOverlay
+          show={showAddOptions}
+          onClose={() => setShowAddOptions(false)}
+          onCreated={() => { setShowAddOptions(false); mutateBills() }}
+        />
+      )}
       <DebugConsole />
     </ToastProvider>
     </SWRConfig>

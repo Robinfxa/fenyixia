@@ -1,3 +1,5 @@
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import { db } from '../db/index.js';
 import { refreshCodexAccessToken } from './codexAuth.js';
 import { callCodex } from './codex.js';
@@ -35,6 +37,82 @@ export interface LunaResponse {
   model: string;
 }
 
+const OFFICIAL_OPENAI_BASE_URL = 'https://api.openai.com/v1';
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const clean = ip.toLowerCase().replace(/^::ffff:/, '');
+  if (net.isIPv4(clean)) {
+    const parts = clean.split('.').map(Number);
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // Cloud IMDS link-local
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // Multicast / reserved
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const norm = ip.toLowerCase();
+    if (norm === '::1' || norm === '::') return true;
+    if (norm.startsWith('fc') || norm.startsWith('fd')) return true; // Unique local
+    if (norm.startsWith('fe8') || norm.startsWith('fe9') || norm.startsWith('fea') || norm.startsWith('feb')) {
+      return true; // Link-local
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Validate custom OpenAI-compatible base_url to block SSRF to localhost / private networks / IMDS.
+ */
+export async function validateSafeBaseUrl(rawUrl: string): Promise<string> {
+  const trimmed = (rawUrl || OFFICIAL_OPENAI_BASE_URL).trim().replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('无效的 Base URL 格式');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('安全策略要求自定义 Base URL 必须使用 https:// 协议');
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('Base URL 不允许包含内嵌账号密码');
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal')
+  ) {
+    throw new Error('安全策略禁止将 Base URL 指向本地或内网主机');
+  }
+
+  if (net.isIP(hostname)) {
+    if (isPrivateOrReservedIp(hostname)) {
+      throw new Error('安全策略禁止将 Base URL 指向环回、内网或保留 IP 地址');
+    }
+  } else {
+    const records = await dns.lookup(hostname, { all: true });
+    if (!records.length) {
+      throw new Error(`无法解析 Base URL 域名: ${hostname}`);
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        throw new Error('安全策略禁止将 Base URL 指向解析到内网或环回地址的域名');
+      }
+    }
+  }
+
+  return trimmed;
+}
+
 export function normalizeModelName(model?: string): string {
   if (!model) return 'gpt-5.6-luna';
   const trimmed = model.trim();
@@ -56,7 +134,7 @@ export interface SystemOpenAiConfig {
 }
 
 export async function getSystemOpenAiConfig(): Promise<SystemOpenAiConfig> {
-  const envBaseUrl = process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
+  const envBaseUrl = (process.env.OPENAI_BASE_URL || OFFICIAL_OPENAI_BASE_URL).trim().replace(/\/+$/, '');
   try {
     const rows = await db.query<{ key: string; value: string }>(
       "SELECT key, value FROM system_settings WHERE key IN ('openai_token', 'openai_model', 'openai_auth_mode', 'openai_account_email', 'openai_base_url')"
@@ -77,17 +155,18 @@ export async function getSystemOpenAiConfig(): Promise<SystemOpenAiConfig> {
       return {
         token: dbToken,
         model: normalizeModelName(dbModel),
-        baseUrl: dbBaseUrl || envBaseUrl,
+        baseUrl: (dbBaseUrl || envBaseUrl).replace(/\/+$/, ''),
         authMode: dbAuthMode || 'api_key',
         accountEmail: dbEmail || undefined,
         source: 'db',
       };
     }
-  } catch (err) {
+  } catch {
     // ignore if table not ready
   }
 
-  const envToken = process.env.OPENAI_OAUTH_TOKEN || process.env.OPENAI_SESSION_TOKEN || process.env.OPENAI_API_KEY || '';
+  const envToken =
+    process.env.OPENAI_OAUTH_TOKEN || process.env.OPENAI_SESSION_TOKEN || process.env.OPENAI_API_KEY || '';
   const envModel = process.env.OPENAI_MODEL || 'gpt-5.6-luna';
   if (envToken) {
     return {
@@ -122,7 +201,7 @@ export async function callOpenAiApi(
   baseUrl: string,
   options?: CallLunaOptions
 ): Promise<LunaResponse> {
-  const cleanBaseUrl = (baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const cleanBaseUrl = await validateSafeBaseUrl(baseUrl || OFFICIAL_OPENAI_BASE_URL);
   const endpoint = `${cleanBaseUrl}/chat/completions`;
 
   const requestBody: any = {
@@ -141,18 +220,22 @@ export async function callOpenAiApi(
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'Authorization': `Bearer ${activeToken}`,
+      Authorization: `Bearer ${activeToken}`,
     },
     body: JSON.stringify(requestBody),
+    signal: AbortSignal.timeout(90_000),
   });
 
-  // If 401 Unauthorized and we have a refresh token in DB, attempt refresh
-  if (res.status === 401) {
+  // Only attempt Codex OAuth token refresh when talking to the official OpenAI endpoint
+  if (res.status === 401 && cleanBaseUrl === OFFICIAL_OPENAI_BASE_URL) {
     try {
+      const modeRow = await db.queryOne<{ value: string }>(
+        "SELECT value FROM system_settings WHERE key = 'openai_auth_mode'"
+      );
       const refreshRow = await db.queryOne<{ value: string }>(
         "SELECT value FROM system_settings WHERE key = 'openai_refresh_token'"
       );
-      if (refreshRow?.value) {
+      if (modeRow?.value === 'codex_oauth' && refreshRow?.value) {
         const refreshed = await refreshCodexAccessToken(refreshRow.value);
         if (refreshed?.access_token) {
           activeToken = refreshed.access_token;
@@ -172,25 +255,24 @@ export async function callOpenAiApi(
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'Authorization': `Bearer ${activeToken}`,
+              Authorization: `Bearer ${activeToken}`,
             },
             body: JSON.stringify(requestBody),
+            signal: AbortSignal.timeout(90_000),
           });
         }
       }
     } catch (refreshErr) {
-      console.warn('[OpenAI] Token auto-refresh failed:', refreshErr);
+      console.warn('OAuth token auto-refresh failed:', refreshErr);
     }
   }
 
   if (!res.ok) {
-    const errorBody = await res.text();
-    if (res.status === 429 && errorBody.includes('billing_not_active')) {
-      throw new Error(
-        'OpenAI 账户未在 platform.openai.com 充值激活 (billing_not_active)。若要使用 ChatGPT 订阅额度，请在管理面板使用「Codex 设备代码授权」；若使用 API Key，请先预充值或配置第三方兼容 Base URL。'
-      );
+    const errText = (await res.text()).slice(0, 300);
+    if (res.status === 401) {
+      throw new Error(`OpenAI 鉴权失败 (401): Token 无效或已过期`);
     }
-    throw new Error(`OpenAI 兼容 API 错误 (${res.status}): ${errorBody}`);
+    throw new Error(`OpenAI 接口请求错误 (${res.status}): ${errText || res.statusText}`);
   }
 
   const data = await res.json();
@@ -221,7 +303,6 @@ export async function callLuna(
   const token = customToken || sysConfig.token;
   const model = normalizeModelName(customModel || sysConfig.model);
 
-  // If system is configured with ChatGPT Codex OAuth and no explicit custom token was passed
   if (sysConfig.authMode === 'codex_oauth' && !customToken) {
     return await callCodex(messages, model, options);
   }

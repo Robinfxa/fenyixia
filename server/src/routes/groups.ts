@@ -1,11 +1,47 @@
 import { Hono } from 'hono';
 import crypto from 'node:crypto';
 import { db } from '../db/index.js';
-import { authMiddleware } from '../middleware/auth.js';
+import { authMiddleware, requireSessionAuth } from '../middleware/auth.js';
 import { AppEnv } from '../types.js';
 
 export const groupsRoute = new Hono<AppEnv>();
 groupsRoute.use('*', authMiddleware);
+
+async function filterAllowedGroupMemberIds(actorUserId: string, candidateIds: string[], existingGroupId?: string): Promise<string[]> {
+  const uniqueIds = [...new Set(candidateIds.map((id) => String(id || '').trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) return [];
+
+  const allowed = new Set<string>([actorUserId]);
+
+  const f1 = await db.query<{ friend_id: string }>(
+    "SELECT user_b as friend_id FROM friendships WHERE user_a = ? AND status = 'accepted'",
+    actorUserId
+  );
+  const f2 = await db.query<{ friend_id: string }>(
+    "SELECT user_a as friend_id FROM friendships WHERE user_b = ? AND status = 'accepted'",
+    actorUserId
+  );
+  for (const r of f1) allowed.add(r.friend_id);
+  for (const r of f2) allowed.add(r.friend_id);
+
+  if (existingGroupId) {
+    const existingMembers = await db.query<{ user_id: string }>(
+      'SELECT user_id FROM group_members WHERE group_id = ?',
+      existingGroupId
+    );
+    for (const m of existingMembers) allowed.add(m.user_id);
+  }
+
+  const permittedCandidates = uniqueIds.filter((id) => allowed.has(id));
+  if (permittedCandidates.length === 0) return [];
+
+  const placeholders = permittedCandidates.map(() => '?').join(', ');
+  const existingUsers = await db.query<{ id: string }>(
+    `SELECT id FROM users WHERE id IN (${placeholders})`,
+    ...permittedCandidates
+  );
+  return existingUsers.map((u) => u.id);
+}
 
 // GET /api/groups - List all groups for current user
 groupsRoute.get('/', async (c) => {
@@ -46,26 +82,34 @@ groupsRoute.get('/', async (c) => {
 // POST /api/groups - Create a group
 groupsRoute.post('/', async (c) => {
   const user = c.get('user');
-  const body = await c.req.json();
-  const { name, emoji = '👥', member_ids = [] } = body;
+  const body: any = await c.req.json().catch(() => ({}));
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 50) : '';
+  const emoji = (typeof body.emoji === 'string' ? body.emoji.trim().slice(0, 10) : '') || '👥';
+  const rawMemberIds: string[] = Array.isArray(body.member_ids) ? body.member_ids : [];
 
   if (!name) {
-    return c.json({ error: 'Group name is required' }, 400);
+    return c.json({ error: '请输入群组名称' }, 400);
   }
 
+  const validFriends = await filterAllowedGroupMemberIds(user.id, rawMemberIds);
+  const allMemberIds = [...new Set([user.id, ...validFriends])];
   const groupId = crypto.randomUUID();
-  const allMemberIds = [...new Set([user.id, ...(member_ids || [])])];
 
   await db.transaction(async (tx) => {
     await tx.run(
       'INSERT INTO groups (id, name, emoji, created_by) VALUES (?, ?, ?, ?)',
-      groupId, name, emoji, user.id
+      groupId,
+      name,
+      emoji,
+      user.id
     );
 
     for (const uid of allMemberIds) {
       await tx.run(
         'INSERT INTO group_members (group_id, user_id, role) VALUES (?, ?, ?)',
-        groupId, uid, uid === user.id ? 'owner' : 'member'
+        groupId,
+        uid,
+        uid === user.id ? 'owner' : 'member'
       );
     }
   });
@@ -94,32 +138,40 @@ groupsRoute.post('/', async (c) => {
 groupsRoute.put('/:id', async (c) => {
   const user = c.get('user');
   const groupId = c.req.param('id');
-  const body = await c.req.json();
-  const { name, emoji } = body;
+  const body: any = await c.req.json().catch(() => ({}));
+  const cleanName = body.name !== undefined ? String(body.name).trim().slice(0, 50) || null : null;
+  const cleanEmoji = body.emoji !== undefined ? String(body.emoji).trim().slice(0, 10) || null : null;
 
   const group = await db.queryOne('SELECT * FROM groups WHERE id = ?', groupId);
   if (!group) {
     return c.json({ error: 'Group not found' }, 404);
   }
 
-  const isMember = await db.queryOne(
-    'SELECT group_id FROM group_members WHERE group_id = ? AND user_id = ?',
-    groupId, user.id
-  );
-  if (!isMember && group.created_by !== user.id) {
-    return c.json({ error: '无权修改此群组' }, 403);
+  const isOwner =
+    group.created_by === user.id ||
+    Boolean(
+      await db.queryOne(
+        "SELECT group_id FROM group_members WHERE group_id = ? AND user_id = ? AND role = 'owner'",
+        groupId,
+        user.id
+      )
+    );
+  if (!isOwner) {
+    return c.json({ error: '只有群主可以修改群组信息' }, 403);
   }
 
   await db.run(
     'UPDATE groups SET name = COALESCE(?, name), emoji = COALESCE(?, emoji) WHERE id = ?',
-    name, emoji, groupId
+    cleanName,
+    cleanEmoji,
+    groupId
   );
 
   return c.json({ success: true });
 });
 
-// DELETE /api/groups/:id - Delete group
-groupsRoute.delete('/:id', async (c) => {
+// DELETE /api/groups/:id - Delete group (owner + session auth)
+groupsRoute.delete('/:id', requireSessionAuth, async (c) => {
   const user = c.get('user');
   const groupId = c.req.param('id');
 
@@ -128,11 +180,15 @@ groupsRoute.delete('/:id', async (c) => {
     return c.json({ error: 'Group not found' }, 404);
   }
 
-  // Only creator or owner can delete group
-  const isOwner = group.created_by === user.id || await db.queryOne(
-    "SELECT group_id FROM group_members WHERE group_id = ? AND user_id = ? AND role = 'owner'",
-    groupId, user.id
-  );
+  const isOwner =
+    group.created_by === user.id ||
+    Boolean(
+      await db.queryOne(
+        "SELECT group_id FROM group_members WHERE group_id = ? AND user_id = ? AND role = 'owner'",
+        groupId,
+        user.id
+      )
+    );
   if (!isOwner) {
     return c.json({ error: '只有群主可以解散群组' }, 403);
   }
@@ -145,12 +201,12 @@ groupsRoute.delete('/:id', async (c) => {
   return c.json({ success: true });
 });
 
-// POST /api/groups/:id/members - Add members
+// POST /api/groups/:id/members - Add members (validated existing friends)
 groupsRoute.post('/:id/members', async (c) => {
   const user = c.get('user');
   const groupId = c.req.param('id');
-  const body = await c.req.json();
-  const userIds: string[] = body.user_ids || body.userIds || [];
+  const body: any = await c.req.json().catch(() => ({}));
+  const rawUserIds: string[] = body.user_ids || body.userIds || [];
 
   const group = await db.queryOne('SELECT * FROM groups WHERE id = ?', groupId);
   if (!group) {
@@ -159,16 +215,19 @@ groupsRoute.post('/:id/members', async (c) => {
 
   const isMember = await db.queryOne(
     'SELECT group_id FROM group_members WHERE group_id = ? AND user_id = ?',
-    groupId, user.id
+    groupId,
+    user.id
   );
   if (!isMember && group.created_by !== user.id) {
     return c.json({ error: '只有群成员可以添加成员' }, 403);
   }
 
-  for (const uid of userIds) {
+  const validIds = await filterAllowedGroupMemberIds(user.id, rawUserIds, groupId);
+  for (const uid of validIds) {
     const exists = await db.queryOne(
       'SELECT group_id FROM group_members WHERE group_id = ? AND user_id = ?',
-      groupId, uid
+      groupId,
+      uid
     );
     if (!exists) {
       await db.run('INSERT INTO group_members (group_id, user_id, role) VALUES (?, ?, ?)', groupId, uid, 'member');
@@ -178,7 +237,7 @@ groupsRoute.post('/:id/members', async (c) => {
   return c.json({ success: true });
 });
 
-// DELETE /api/groups/:id/members/:userId - Remove member
+// DELETE /api/groups/:id/members/:userId - Remove member (blocks owner self-removal creating orphan group)
 groupsRoute.delete('/:id/members/:userId', async (c) => {
   const user = c.get('user');
   const groupId = c.req.param('id');
@@ -189,11 +248,19 @@ groupsRoute.delete('/:id/members/:userId', async (c) => {
     return c.json({ error: 'Group not found' }, 404);
   }
 
-  // Allowed if removing oneself, or if user is owner
-  const isOwner = group.created_by === user.id || await db.queryOne(
-    "SELECT group_id FROM group_members WHERE group_id = ? AND user_id = ? AND role = 'owner'",
-    groupId, user.id
-  );
+  if (targetUserId === group.created_by) {
+    return c.json({ error: '群主不能直接退出群组，如需移除请直接解散群组' }, 400);
+  }
+
+  const isOwner =
+    group.created_by === user.id ||
+    Boolean(
+      await db.queryOne(
+        "SELECT group_id FROM group_members WHERE group_id = ? AND user_id = ? AND role = 'owner'",
+        groupId,
+        user.id
+      )
+    );
   if (user.id !== targetUserId && !isOwner) {
     return c.json({ error: '无权移除该成员' }, 403);
   }
@@ -206,25 +273,29 @@ groupsRoute.delete('/:id/members/:userId', async (c) => {
 groupsRoute.put('/:id/members', async (c) => {
   const user = c.get('user');
   const groupId = c.req.param('id');
-  const body = await c.req.json();
-  const userIds: string[] = body.user_ids || body.userIds || [];
+  const body: any = await c.req.json().catch(() => ({}));
+  const rawUserIds: string[] = body.user_ids || body.userIds || [];
 
   const group = await db.queryOne('SELECT * FROM groups WHERE id = ?', groupId);
   if (!group) {
     return c.json({ error: 'Group not found' }, 404);
   }
 
-  // Only the group owner/creator can replace the full member list
-  const isOwner = group.created_by === user.id || await db.queryOne(
-    "SELECT group_id FROM group_members WHERE group_id = ? AND user_id = ? AND role = 'owner'",
-    groupId, user.id
-  );
+  const isOwner =
+    group.created_by === user.id ||
+    Boolean(
+      await db.queryOne(
+        "SELECT group_id FROM group_members WHERE group_id = ? AND user_id = ? AND role = 'owner'",
+        groupId,
+        user.id
+      )
+    );
   if (!isOwner) {
     return c.json({ error: '只有群主可以设置群组成员' }, 403);
   }
 
-  // Owner must always remain in the list
-  const allIds = [...new Set([group.created_by, ...userIds])];
+  const validIds = await filterAllowedGroupMemberIds(user.id, rawUserIds, groupId);
+  const allIds = [...new Set([group.created_by, ...validIds])];
 
   await db.transaction(async (tx) => {
     await tx.run('DELETE FROM group_members WHERE group_id = ?', groupId);
@@ -240,4 +311,3 @@ groupsRoute.put('/:id/members', async (c) => {
 
   return c.json({ success: true });
 });
-

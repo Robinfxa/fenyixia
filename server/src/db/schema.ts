@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS bill_items (
   bill_id VARCHAR NOT NULL,
   name VARCHAR NOT NULL,
   price DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-  qty INTEGER NOT NULL DEFAULT 1,
+  qty DECIMAL(10,3) NOT NULL DEFAULT 1,
   sort_order INTEGER DEFAULT 0
 );
 
@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS invitations (
   inviter_id VARCHAR NOT NULL,
   token VARCHAR UNIQUE NOT NULL,
   claimed_by VARCHAR,
+  status VARCHAR DEFAULT 'pending',
   expires_at TIMESTAMP,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -223,6 +224,7 @@ CREATE INDEX IF NOT EXISTS idx_bill_items_bill ON bill_items(bill_id);
 CREATE INDEX IF NOT EXISTS idx_bill_item_members_user ON bill_item_members(user_id);
 CREATE INDEX IF NOT EXISTS idx_friendships_a ON friendships(user_a);
 CREATE INDEX IF NOT EXISTS idx_friendships_b ON friendships(user_b);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_friendships_pair ON friendships(user_a, user_b);
 CREATE INDEX IF NOT EXISTS idx_payment_proofs_bill ON payment_proofs(bill_id);
 CREATE INDEX IF NOT EXISTS idx_manual_payments_bill ON manual_payments(bill_id);
 CREATE INDEX IF NOT EXISTS idx_bill_disputes_bill ON bill_disputes(bill_id);

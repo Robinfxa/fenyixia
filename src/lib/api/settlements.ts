@@ -79,11 +79,11 @@ export async function uploadProofImage(file: File): Promise<{ url: string; filen
 
 export async function confirmSettlement(
   cycleId: string,
-  proofImageUrl: string,
+  proofImageUrl?: string | null,
   proofNote?: string
-): Promise<{ success: boolean; cleared_bills_count: number; proof_image_url: string }> {
+): Promise<{ success: boolean; cleared_bills_count: number; proof_image_url: string | null }> {
   return await api.post(`/api/settlements/${cycleId}/confirm`, {
-    proof_image_url: proofImageUrl,
+    proof_image_url: proofImageUrl || '',
     proof_note: proofNote || '',
   });
 }

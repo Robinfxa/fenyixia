@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
+import { resolveUploadUrl } from '../../lib/apiClient'
 
 interface ImageViewerProps {
   src: string | null
@@ -11,6 +12,7 @@ interface ImageViewerProps {
 export default function ImageViewer({ src, title = '付款凭证', note, onClose }: ImageViewerProps) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(false)
+  const resolvedSrc = resolveUploadUrl(src)
 
   // Reset state when src changes
   useEffect(() => {
@@ -53,7 +55,7 @@ export default function ImageViewer({ src, title = '付款凭证', note, onClose
             alignItems: 'center',
             justifyContent: 'center',
             padding: 16,
-            touchAction: 'none',
+            touchAction: 'manipulation',
           }}
         >
           {/* Modal Window Container */}
@@ -128,6 +130,7 @@ export default function ImageViewer({ src, title = '付款凭证', note, onClose
                 justifyContent: 'center',
                 background: 'var(--bg, #ffffff)',
                 minHeight: 180,
+                touchAction: 'pan-x pan-y pinch-zoom',
               }}
             >
               <div
@@ -186,7 +189,7 @@ export default function ImageViewer({ src, title = '付款凭证', note, onClose
                   </div>
                 ) : (
                   <img
-                    src={src!}
+                    src={resolvedSrc}
                     alt="付款凭证详情"
                     onLoad={() => setLoading(false)}
                     onError={() => {

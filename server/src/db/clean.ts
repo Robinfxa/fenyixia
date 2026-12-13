@@ -1,9 +1,11 @@
+import '../env.js';
 import { initDb, db, closeDb } from './index.js';
 
 async function main() {
   await initDb();
-  console.log('Cleaning all test data from database...');
-  await db.run("DELETE FROM users WHERE email != 'robinfxa@gmail.com'");
+  const adminEmail = (process.env.ADMIN_EMAIL || 'robinfxa@gmail.com').trim().toLowerCase();
+  console.log(`Cleaning all test data from database (preserving admin ${adminEmail})...`);
+  await db.run('DELETE FROM users WHERE lower(email) != ?', adminEmail);
   await db.run('DELETE FROM bills');
   await db.run('DELETE FROM bill_items');
   await db.run('DELETE FROM bill_item_members');
@@ -21,6 +23,7 @@ async function main() {
   await db.run('DELETE FROM receipt_scans');
   await db.run('DELETE FROM api_tokens');
   await db.run('DELETE FROM token_usage');
+  await db.run('DELETE FROM settlement_cycles');
   await db.run('CHECKPOINT;');
   await db.run('VACUUM;');
   console.log('✓ Database cleaned and vacuumed! Retained clean admin account.');
@@ -32,4 +35,3 @@ main().catch((err) => {
   console.error('Clean failed:', err);
   process.exit(1);
 });
-
