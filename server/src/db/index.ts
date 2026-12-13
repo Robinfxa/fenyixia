@@ -278,13 +278,53 @@ export async function initDb(dbFilePath?: string): Promise<void> {
     console.warn('invitations status column migration skipped:', err);
   }
 
-  // Schema migration 4: bill_items.qty INTEGER -> DECIMAL(10,3)
+  // Schema migration 4: bill_items.qty INTEGER -> DECIMAL(10,3) (temporarily dropping/recreating secondary indexes)
   try {
     const itemCols = await query<{ name: string; type: string }>("PRAGMA table_info('bill_items')");
     const qtyCol = itemCols.find((c) => c.name === 'qty');
     if (qtyCol && qtyCol.type.toUpperCase() === 'INTEGER') {
+      const depIndexes = await query<{ index_name: string; sql: string }>(
+        "SELECT index_name, sql FROM duckdb_indexes() WHERE table_name = 'bill_items'"
+      );
+      for (const idx of depIndexes) {
+        const safeName = String(idx.index_name).replace(/"/g, '""');
+        await run(`DROP INDEX IF EXISTS "${safeName}"`);
+      }
       await run('ALTER TABLE bill_items ALTER COLUMN qty SET DATA TYPE DECIMAL(10,3)');
+      for (const idx of depIndexes) {
+        if (idx.sql) {
+          await run(idx.sql);
+        }
+      }
       await run('CHECKPOINT;');
+    }
+
+    // Idempotent repair for historical weighed items whose <0.5 qty was truncated to 0 by legacy INTEGER column
+    const zeroQtyBills = await query<{
+      bill_id: string;
+      item_id: string;
+      item_price: number;
+      diff: number;
+    }>(`
+      SELECT
+        b.id AS bill_id,
+        MAX(CASE WHEN bi.qty = 0 AND bi.price > 0 THEN bi.id ELSE NULL END) AS item_id,
+        MAX(CASE WHEN bi.qty = 0 AND bi.price > 0 THEN CAST(bi.price AS DOUBLE) ELSE NULL END) AS item_price,
+        ROUND(CAST(b.total_amount AS DOUBLE) - SUM(CAST(bi.price AS DOUBLE) * CAST(bi.qty AS DOUBLE)), 2) AS diff
+      FROM bills b
+      JOIN bill_items bi ON bi.bill_id = b.id
+      GROUP BY b.id, b.total_amount
+      HAVING COUNT(CASE WHEN bi.qty = 0 AND bi.price > 0 THEN 1 END) = 1
+         AND ROUND(CAST(b.total_amount AS DOUBLE) - SUM(CAST(bi.price AS DOUBLE) * CAST(bi.qty AS DOUBLE)), 2) > 0
+    `);
+    for (const row of zeroQtyBills) {
+      if (row.item_id && row.item_price > 0 && row.diff > 0) {
+        const recoveredQty = Math.round((row.diff / row.item_price) * 1000) / 1000;
+        if (recoveredQty > 0 && Math.abs(Math.round(recoveredQty * row.item_price * 100) / 100 - row.diff) < 0.005) {
+          await run('UPDATE bill_items SET qty = ? WHERE id = ?', recoveredQty, row.item_id);
+          await run('CHECKPOINT;');
+        }
+      }
     }
   } catch (err) {
     console.warn('bill_items.qty decimal migration skipped:', err);
