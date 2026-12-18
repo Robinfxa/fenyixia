@@ -378,7 +378,27 @@ async function runAuditRegressionSuite() {
 
     const billAfterWithdraw = await reqJson('GET', `/api/bills/${billId}`, { token: aliceToken });
     assert.equal(billAfterWithdraw.data.bill.settled, false);
-    console.log('✓ 7. Proof upload, /uploads/proofs/* auth gate & proof withdrawal settled-resync verified');
+
+    // Mobile upload compatibility: extensionless / .jfif with empty MIME + valid PNG magic bytes succeeds
+    const mobileProofForm = new FormData();
+    mobileProofForm.append('file', new File([pngBytes], 'IMG_20260418.jfif', { type: '' }));
+    const mobileUploadRes = await reqJson('POST', '/api/upload/proof', {
+      token: bobToken,
+      body: mobileProofForm,
+    });
+    assert.equal(mobileUploadRes.status, 200);
+    assert.ok(String(mobileUploadRes.data.url).endsWith('.png'));
+
+    // Dangerous extension (.svg) must still be rejected with 400
+    const svgForm = new FormData();
+    svgForm.append('file', new File([pngBytes], 'evil.svg', { type: 'image/svg+xml' }));
+    const svgUploadRes = await reqJson('POST', '/api/upload/proof', {
+      token: bobToken,
+      body: svgForm,
+    });
+    assert.equal(svgUploadRes.status, 400);
+
+    console.log('✓ 7. Proof upload, /uploads/proofs/* auth gate, mobile MIME/ext compat & proof withdrawal verified');
 
     // ------------------------------------------------------------------
     // 8. Weekly Settlement: Skip Non-Respawn, Group Non-Friend Pair, 0.00 Mutual Offset & No Proof Pollution

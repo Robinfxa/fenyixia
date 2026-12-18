@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import type { Bill, PaymentProof, Member, BillDispute } from '../../lib/types'
 import { fmtMoney, fmtISODate, copyToClipboard, getMemberBillShare, roundCents } from '../../lib/utils'
 import { resolveUploadUrl } from '../../lib/apiClient'
+import { prepareUploadImage } from '../../lib/imageCompress'
 import { toggleSettled, deleteBill } from '../../lib/api/bills'
 import { getPaymentProofs, uploadPaymentProof, deletePaymentProof, toggleManualPayment, getManualPayments } from '../../lib/api/payments'
 import { fetchDispute, resolveDispute, updateDispute } from '../../lib/api/disputes'
@@ -177,10 +178,14 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
 
   const handleUploadProof = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
-    if (!file) return
+    e.target.value = ''
+    if (!file || uploading) return
     setUploading(true)
+    let previewToRevoke: string | null = null
     try {
-      await uploadPaymentProof(bill.id, file)
+      const prepared = await prepareUploadImage(file, { maxDimension: 1600, quality: 0.84 })
+      previewToRevoke = prepared.previewUrl
+      await uploadPaymentProof(bill.id, prepared.file)
       const updated = await getPaymentProofs(bill.id)
       setProofs(updated)
       onRefresh()
@@ -189,16 +194,20 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
       console.error('Upload failed:', err)
       showToast(err?.message || '凭证上传失败')
     } finally {
+      if (previewToRevoke?.startsWith('blob:')) URL.revokeObjectURL(previewToRevoke)
       setUploading(false)
-      e.target.value = ''
     }
   }
 
   const doUploadBlob = useCallback(async (blob: Blob) => {
     if (uploading) return
     setUploading(true)
+    let previewToRevoke: string | null = null
     try {
-      await uploadPaymentProof(bill.id, blob)
+      const rawFile = blob instanceof File ? blob : new File([blob], 'proof.png', { type: blob.type || 'image/png' })
+      const prepared = await prepareUploadImage(rawFile, { maxDimension: 1600, quality: 0.84 })
+      previewToRevoke = prepared.previewUrl
+      await uploadPaymentProof(bill.id, prepared.file)
       const updated = await getPaymentProofs(bill.id)
       setProofs(updated)
       onRefresh()
@@ -207,6 +216,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
       console.error('Upload failed:', err)
       showToast(err?.message || '凭证上传失败')
     } finally {
+      if (previewToRevoke?.startsWith('blob:')) URL.revokeObjectURL(previewToRevoke)
       setUploading(false)
     }
   }, [bill.id, uploading, onRefresh, showToast])
@@ -618,22 +628,24 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                               <span>✓</span> 已上传付款凭证
                             </div>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <button
-                                type="button"
-                                onClick={() => fileInputRef.current?.click()}
-                                disabled={uploading || busyAction}
+                              <label
+                                htmlFor={`proof-upload-${bill.id}`}
                                 style={{
                                   background: 'var(--bg3)',
                                   border: '1px solid var(--sep)',
                                   borderRadius: 8,
-                                  padding: '4px 10px',
+                                  padding: '6px 10px',
                                   fontSize: 12,
                                   color: 'var(--label2)',
-                                  cursor: 'pointer',
+                                  cursor: uploading || busyAction ? 'not-allowed' : 'pointer',
+                                  opacity: uploading || busyAction ? 0.6 : 1,
+                                  pointerEvents: uploading || busyAction ? 'none' : 'auto',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
                                 }}
                               >
-                                {uploading ? '上传中...' : '更换凭证'}
-                              </button>
+                                {uploading ? '压缩上传中...' : '更换凭证'}
+                              </label>
                               <button
                                 type="button"
                                 onClick={(e) => handleDeleteProof(myProof, e)}
@@ -699,9 +711,14 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                       )
                     }
                     return (
-                      <div
+                      <label
+                        htmlFor={`proof-upload-${bill.id}`}
                         className="proof-upload-area"
-                        onClick={() => fileInputRef.current?.click()}
+                        style={{
+                          display: 'block',
+                          pointerEvents: uploading ? 'none' : 'auto',
+                          opacity: uploading ? 0.7 : 1,
+                        }}
                         onPaste={e => {
                           const items = Array.from(e.clipboardData.items)
                           const imageItem = items.find(i => i.type.startsWith('image/'))
@@ -710,17 +727,19 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                         tabIndex={0}
                       >
                         {uploading
-                          ? '上传中...'
-                          : <><div>📷 点击选择文件</div><div className="proof-upload-hint">或直接 Ctrl+V 粘贴截图</div></>
+                          ? '⏳ 正在压缩并上传...'
+                          : <><div>📷 点击选择图片 / 拍照</div><div className="proof-upload-hint">支持自动压缩手机原图，或直接 Ctrl+V 粘贴截图</div></>
                         }
-                      </div>
+                      </label>
                     )
                   })()}
                   <input
+                    id={`proof-upload-${bill.id}`}
                     ref={fileInputRef}
                     type="file"
                     accept="image/*"
-                    style={{ display: 'none' }}
+                    className="sr-only-file-input"
+                    disabled={uploading || busyAction}
                     onChange={handleUploadProof}
                   />
                 </div>

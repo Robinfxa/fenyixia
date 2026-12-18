@@ -10,26 +10,54 @@ interface CropOverlayProps {
 type Corner = [number, number]
 
 function detectReceiptCorners(img: HTMLImageElement): Corner[] {
-  const SCALE = Math.min(1, 600 / Math.max(img.width, img.height))
-  const W = Math.round(img.width * SCALE)
-  const H = Math.round(img.height * SCALE)
+  const srcW = img.naturalWidth || img.width
+  const srcH = img.naturalHeight || img.height
+  const SCALE = Math.min(1, 480 / Math.max(srcW, srcH))
+  const W = Math.max(1, Math.round(srcW * SCALE))
+  const H = Math.max(1, Math.round(srcH * SCALE))
 
   const off = document.createElement('canvas')
   off.width = W; off.height = H
-  const oc = off.getContext('2d')!
+  const oc = off.getContext('2d', { willReadFrequently: true })
+  if (!oc) {
+    const p = 0.08
+    return [
+      [srcW * p, srcH * p],
+      [srcW * (1 - p), srcH * p],
+      [srcW * (1 - p), srcH * (1 - p)],
+      [srcW * p, srcH * (1 - p)],
+    ]
+  }
   oc.drawImage(img, 0, 0, W, H)
   const px = oc.getImageData(0, 0, W, H).data
+  // Immediately release offscreen canvas memory on mobile
+  off.width = 0
+  off.height = 0
 
-  const bright = new Float32Array(W * H)
-  for (let i = 0; i < W * H; i++)
-    bright[i] = 0.299 * px[i * 4]! + 0.587 * px[i * 4 + 1]! + 0.114 * px[i * 4 + 2]!
+  const totalPx = W * H
+  const bright = new Uint8Array(totalPx)
+  const hist = new Uint32Array(256)
+  for (let i = 0; i < totalPx; i++) {
+    const b = Math.min(255, Math.round(0.299 * px[i * 4]! + 0.587 * px[i * 4 + 1]! + 0.114 * px[i * 4 + 2]!))
+    bright[i] = b
+    hist[b]! += 1
+  }
 
-  const sorted = Array.from(bright).sort((a, b) => a - b)
-  const medianBright = sorted[Math.floor(sorted.length * 0.7)] ?? 128
+  // O(256) histogram 70th-percentile calculation (replaces O(N log N) Array.sort that froze mobile JS threads)
+  const targetRank = Math.floor(totalPx * 0.7)
+  let acc = 0
+  let medianBright = 128
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v]!
+    if (acc >= targetRank) {
+      medianBright = v
+      break
+    }
+  }
   const threshold = Math.min(medianBright * 0.75, 160)
 
-  const mask = new Uint8Array(W * H)
-  for (let i = 0; i < W * H; i++)
+  const mask = new Uint8Array(totalPx)
+  for (let i = 0; i < totalPx; i++)
     mask[i] = bright[i]! > threshold ? 1 : 0
 
   const margin = Math.floor(Math.min(W, H) * 0.03)
@@ -56,10 +84,10 @@ function detectReceiptCorners(img: HTMLImageElement): Corner[] {
   if (!found || (x1 - x0) < W * 0.25 || (y1 - y0) < H * 0.25) {
     const p = 0.08
     return [
-      [img.width * p, img.height * p],
-      [img.width * (1 - p), img.height * p],
-      [img.width * (1 - p), img.height * (1 - p)],
-      [img.width * p, img.height * (1 - p)]
+      [srcW * p, srcH * p],
+      [srcW * (1 - p), srcH * p],
+      [srcW * (1 - p), srcH * (1 - p)],
+      [srcW * p, srcH * (1 - p)]
     ]
   }
 
@@ -207,26 +235,59 @@ export default function CropOverlay({ image, onCropped, onSkip, onCancel }: Crop
 
   const confirmCrop = () => {
     if (corners.length !== 4) return
+    const imgW = image.naturalWidth || image.width
+    const imgH = image.naturalHeight || image.height
     const xs = corners.map(c => c[0]), ys = corners.map(c => c[1])
     const x0 = Math.max(0, Math.min(...xs))
     const y0 = Math.max(0, Math.min(...ys))
-    const x1 = Math.min(image.width, Math.max(...xs))
-    const y1 = Math.min(image.height, Math.max(...ys))
+    const x1 = Math.min(imgW, Math.max(...xs))
+    const y1 = Math.min(imgH, Math.max(...ys))
     const cw = x1 - x0, ch = y1 - y0
     if (cw < 10 || ch < 10) return
 
-    const oc = document.createElement('canvas')
-    oc.width = cw; oc.height = ch
-    const octx = oc.getContext('2d')!
+    // Cap output canvas size to <= 1800px so iOS Safari never hits its 16.7MP canvas limit
+    const MAX_OUT_DIM = 1800
+    const outScale = Math.min(1, MAX_OUT_DIM / Math.max(cw, ch))
+    const outW = Math.max(1, Math.round(cw * outScale))
+    const outH = Math.max(1, Math.round(ch * outScale))
 
+    const oc = document.createElement('canvas')
+    oc.width = outW
+    oc.height = outH
+    const octx = oc.getContext('2d')
+    if (!octx) {
+      onSkip()
+      return
+    }
+
+    octx.fillStyle = '#FFFFFF'
+    octx.fillRect(0, 0, outW, outH)
+    octx.save()
+    octx.scale(outScale, outScale)
     octx.beginPath()
     octx.moveTo(corners[0]![0] - x0, corners[0]![1] - y0)
     corners.forEach(c => octx.lineTo(c[0] - x0, c[1] - y0))
     octx.closePath()
     octx.clip()
+    octx.imageSmoothingEnabled = true
+    octx.imageSmoothingQuality = 'high'
     octx.drawImage(image, -x0, -y0)
+    octx.restore()
 
-    oc.toBlob(blob => { if (blob) onCropped(blob) }, 'image/jpeg', 0.92)
+    oc.toBlob(
+      blob => {
+        oc.width = 0
+        oc.height = 0
+        if (blob && blob.size > 0) {
+          onCropped(blob)
+        } else {
+          // Graceful fallback instead of silently hanging when a mobile browser rejects canvas export
+          onSkip()
+        }
+      },
+      'image/jpeg',
+      0.88
+    )
   }
 
   return (

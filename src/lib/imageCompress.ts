@@ -1,96 +1,368 @@
 /**
- * Utility to validate and automatically compress avatar/user images before upload.
+ * Unified mobile-safe image decoding, downscaling, and JPEG compression utilities.
+ *
+ * Designed specifically for iOS Safari / Android Chrome / in-app WebViews:
+ * - Avoids FileReader.readAsDataURL() memory spikes on 12MP–50MP phone photos
+ * - Uses createImageBitmap() with decode-time downscaling when supported
+ * - Caps canvas dimensions well below iOS Safari's 16.7MP canvas limit
+ * - Releases canvas backing store (width = 0, height = 0) immediately after export
+ * - Accepts empty MIME types from Android/WeChat pickers and converts iOS HEIC -> JPEG
  */
 
 export interface CompressionResult {
   blob: Blob;
+  file: File;
   originalSize: number;
   compressedSize: number;
   width: number;
   height: number;
+  previewUrl: string;
+  /** @deprecated Kept for backwards compatibility; equals previewUrl */
   dataUrl: string;
 }
 
-export const MAX_AVATAR_RAW_SIZE = 10 * 1024 * 1024; // 10MB limit for raw selected image
+export interface PrepareImageOptions {
+  maxDimension?: number;
+  quality?: number;
+  maxRawBytes?: number;
+  fileName?: string;
+}
+
+export const MAX_AVATAR_RAW_SIZE = 25 * 1024 * 1024; // 25MB raw mobile photo tolerance before client downscale
+export const MAX_UPLOAD_RAW_SIZE = 30 * 1024 * 1024; // 30MB raw mobile photo tolerance before client downscale
+
+const SUPPORTED_IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|heic|heif|jfif|bmp|avif)$/i;
+const DISALLOWED_EXT_RE = /\.(svg|svgz|html?|xhtml|js|mjs|cjs|pdf|zip|mp4|mov|webm|txt|json)$/i;
 
 /**
- * Validates and compresses an image to avatar dimensions (default 400x400)
- * Uses square center-crop and JPEG compression (0.85 quality).
+ * Permissive mobile-friendly image file check.
+ * Android / WeChat / OEM file pickers frequently return `file.type === ''` or extensionless names.
+ */
+export function isLikelyImageFile(file: File | Blob): boolean {
+  const mime = (file.type || '').toLowerCase();
+  if (mime.startsWith('image/')) {
+    return mime !== 'image/svg+xml';
+  }
+  if (file instanceof File) {
+    const name = file.name || '';
+    if (DISALLOWED_EXT_RE.test(name)) return false;
+    if (SUPPORTED_IMAGE_EXT_RE.test(name)) return true;
+    // Empty MIME + no extension (e.g., Android content:// URI picker) — allow and let decoder verify
+    if (!mime && !name.includes('.')) return true;
+  }
+  return !mime;
+}
+
+function isHeicLike(file: File | Blob): boolean {
+  const mime = (file.type || '').toLowerCase();
+  if (mime.includes('heic') || mime.includes('heif')) return true;
+  if (file instanceof File && /\.(heic|heif)$/i.test(file.name || '')) return true;
+  return false;
+}
+
+function releaseCanvas(canvas: HTMLCanvasElement) {
+  try {
+    canvas.width = 0;
+    canvas.height = 0;
+  } catch {
+    // ignore
+  }
+}
+
+function exportCanvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob && blob.size > 0) {
+          resolve(blob);
+        } else {
+          reject(new Error('图片压缩导出失败，请重试'));
+        }
+      },
+      'image/jpeg',
+      quality
+    );
+  });
+}
+
+function loadHtmlImageFromBlob(blob: Blob): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        resolve(img);
+      } else {
+        reject(new Error('图片尺寸无效'));
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(
+        new Error(
+          isHeicLike(blob)
+            ? '当前浏览器无法直接解码 HEIC 原图，请在相册截屏或将相机格式设为「兼容性最好 (JPG)」后重试'
+            : '无法解码该图片，请确认文件未损坏或截图后重试'
+        )
+      );
+    };
+    img.src = url;
+  });
+}
+
+/**
+ * Decode a File/Blob and downscale + encode it to a mobile/server-friendly JPEG File.
+ * Preserves aspect ratio, obeys EXIF orientation (modern browsers & createImageBitmap),
+ * and guarantees output stays well within both iOS Canvas limits and backend 10MB limits.
+ */
+export async function prepareUploadImage(
+  file: File | Blob,
+  options: PrepareImageOptions = {}
+): Promise<CompressionResult> {
+  const maxDimension = options.maxDimension ?? 1600;
+  const quality = options.quality ?? 0.84;
+  const maxRawBytes = options.maxRawBytes ?? MAX_UPLOAD_RAW_SIZE;
+
+  if (file.size === 0) {
+    throw new Error('所选图片文件为空，请重新选择');
+  }
+  if (file.size > maxRawBytes) {
+    throw new Error(`原图超过 ${(maxRawBytes / (1024 * 1024)).toFixed(0)}MB 限制，请先截图或裁剪后上传`);
+  }
+  if (!isLikelyImageFile(file)) {
+    throw new Error('请选择有效的图片文件 (JPG、PNG、WebP 等)');
+  }
+
+  let source: CanvasImageSource | null = null;
+  let srcW = 0;
+  let srcH = 0;
+  let closeBitmap: (() => void) | null = null;
+
+  // Prefer createImageBitmap (off-main-thread decode + respects EXIF orientation)
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' } as ImageBitmapOptions);
+      source = bitmap;
+      srcW = bitmap.width;
+      srcH = bitmap.height;
+      closeBitmap = () => {
+        try {
+          bitmap.close();
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      // Fallback to HTMLImageElement (some older WebViews reject options arg or specific formats)
+      try {
+        const bitmap = await createImageBitmap(file);
+        source = bitmap;
+        srcW = bitmap.width;
+        srcH = bitmap.height;
+        closeBitmap = () => {
+          try {
+            bitmap.close();
+          } catch {
+            // ignore
+          }
+        };
+      } catch {
+        source = null;
+      }
+    }
+  }
+
+  if (!source) {
+    const img = await loadHtmlImageFromBlob(file);
+    source = img;
+    srcW = img.naturalWidth || img.width;
+    srcH = img.naturalHeight || img.height;
+  }
+
+  const canvas = document.createElement('canvas');
+  try {
+    let targetW = srcW;
+    let targetH = srcH;
+    if (targetW > maxDimension || targetH > maxDimension) {
+      if (targetW >= targetH) {
+        targetH = Math.max(1, Math.round((targetH * maxDimension) / targetW));
+        targetW = maxDimension;
+      } else {
+        targetW = Math.max(1, Math.round((targetW * maxDimension) / targetH));
+        targetH = maxDimension;
+      }
+    }
+
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('设备内存不足，无法初始化图片画布');
+    }
+
+    // Fill white background so transparent PNG screenshots don't turn black in JPEG
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, 0, 0, targetW, targetH);
+
+    let blob = await exportCanvasToJpegBlob(canvas, quality);
+
+    // Secondary pass if unusually dense screenshot still exceeds 4MB
+    if (blob.size > 4 * 1024 * 1024 && quality > 0.7) {
+      blob = await exportCanvasToJpegBlob(canvas, 0.72);
+    }
+
+    const baseName =
+      options.fileName ||
+      (file instanceof File && file.name
+        ? file.name.replace(/\.[^.]+$/, '') + '.jpg'
+        : `photo_${Date.now()}.jpg`);
+
+    const normalizedFile = new File([blob], baseName, {
+      type: 'image/jpeg',
+      lastModified: Date.now(),
+    });
+    const previewUrl = URL.createObjectURL(blob);
+
+    return {
+      blob,
+      file: normalizedFile,
+      originalSize: file.size,
+      compressedSize: blob.size,
+      width: targetW,
+      height: targetH,
+      previewUrl,
+      dataUrl: previewUrl,
+    };
+  } finally {
+    closeBitmap?.();
+    releaseCanvas(canvas);
+  }
+}
+
+/**
+ * Load an HTMLImageElement from a normalized Blob (safe for CropOverlay).
+ * Caller owns revoking the returned `previewUrl` when done.
+ */
+export async function prepareImageForCrop(
+  file: File | Blob,
+  maxDimension: number = 1800
+): Promise<{ file: File; blob: Blob; image: HTMLImageElement; previewUrl: string }> {
+  const prepared = await prepareUploadImage(file, { maxDimension, quality: 0.88 });
+  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => {
+      URL.revokeObjectURL(prepared.previewUrl);
+      reject(new Error('图片加载失败，请重试'));
+    };
+    img.src = prepared.previewUrl;
+  });
+  return {
+    file: prepared.file,
+    blob: prepared.blob,
+    image,
+    previewUrl: prepared.previewUrl,
+  };
+}
+
+/**
+ * Validates and compresses an image to square avatar dimensions (default 400x400).
+ * Uses safe decode + square center-crop + JPEG compression.
  */
 export async function compressAvatar(
   file: File,
   targetSize: number = 400,
   quality: number = 0.85
 ): Promise<CompressionResult> {
+  if (file.size === 0) {
+    throw new Error('所选头像文件为空');
+  }
   if (file.size > MAX_AVATAR_RAW_SIZE) {
-    throw new Error(`图片大小不能超过 ${(MAX_AVATAR_RAW_SIZE / (1024 * 1024)).toFixed(0)}MB`);
+    throw new Error(`原图大小不能超过 ${(MAX_AVATAR_RAW_SIZE / (1024 * 1024)).toFixed(0)}MB`);
+  }
+  if (!isLikelyImageFile(file)) {
+    throw new Error('请选择有效的图片文件 (JPG、PNG、WebP 等)');
   }
 
-  if (!file.type.startsWith('image/')) {
-    throw new Error('请选择有效的图片文件 (JPG, PNG, WebP 等)');
-  }
+  let source: CanvasImageSource | null = null;
+  let sw = 0;
+  let sh = 0;
+  let closeBitmap: (() => void) | null = null;
 
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('读取图片文件失败'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('解析图片数据失败'));
-      img.onload = () => {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' } as ImageBitmapOptions);
+      source = bitmap;
+      sw = bitmap.width;
+      sh = bitmap.height;
+      closeBitmap = () => {
         try {
-          const canvas = document.createElement('canvas');
-          canvas.width = targetSize;
-          canvas.height = targetSize;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            return reject(new Error('无法创建图片压缩画布上下文'));
-          }
-
-          // Calculate center crop (cover style)
-          const sw = img.width;
-          const sh = img.height;
-          let sx = 0;
-          let sy = 0;
-          let sSize = sw;
-
-          if (sw > sh) {
-            sSize = sh;
-            sx = (sw - sh) / 2;
-          } else if (sh > sw) {
-            sSize = sw;
-            sy = (sh - sw) / 2;
-          }
-
-          // Draw cropped & scaled square
-          ctx.drawImage(img, sx, sy, sSize, sSize, 0, 0, targetSize, targetSize);
-
-          const mimeType = 'image/jpeg';
-          canvas.toBlob(
-            (blob) => {
-              if (!blob) {
-                return reject(new Error('图片压缩导出失败'));
-              }
-              const dataUrl = canvas.toDataURL(mimeType, quality);
-              resolve({
-                blob,
-                originalSize: file.size,
-                compressedSize: blob.size,
-                width: targetSize,
-                height: targetSize,
-                dataUrl,
-              });
-            },
-            mimeType,
-            quality
-          );
-        } catch (err: any) {
-          reject(err);
-        }
+          bitmap.close();
+        } catch {}
       };
-      img.src = reader.result as string;
+    } catch {
+      source = null;
+    }
+  }
+
+  if (!source) {
+    const img = await loadHtmlImageFromBlob(file);
+    source = img;
+    sw = img.naturalWidth || img.width;
+    sh = img.naturalHeight || img.height;
+  }
+
+  const canvas = document.createElement('canvas');
+  try {
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('无法创建图片压缩画布上下文');
+    }
+
+    let sx = 0;
+    let sy = 0;
+    let sSize = sw;
+    if (sw > sh) {
+      sSize = sh;
+      sx = (sw - sh) / 2;
+    } else if (sh > sw) {
+      sSize = sw;
+      sy = (sh - sw) / 2;
+    }
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, targetSize, targetSize);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, sx, sy, sSize, sSize, 0, 0, targetSize, targetSize);
+
+    const blob = await exportCanvasToJpegBlob(canvas, quality);
+    const normalizedFile = new File([blob], `avatar_${Date.now()}.jpg`, {
+      type: 'image/jpeg',
+      lastModified: Date.now(),
+    });
+    const previewUrl = URL.createObjectURL(blob);
+
+    return {
+      blob,
+      file: normalizedFile,
+      originalSize: file.size,
+      compressedSize: blob.size,
+      width: targetSize,
+      height: targetSize,
+      previewUrl,
+      dataUrl: previewUrl,
     };
-    reader.readAsDataURL(file);
-  });
+  } finally {
+    closeBitmap?.();
+    releaseCanvas(canvas);
+  }
 }
 
 /**

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import { useBills } from '../hooks/useBills';
@@ -15,6 +15,7 @@ import {
 import { useToast } from '../contexts/ToastContext';
 import { fmtMoney, fmtISODate } from '../lib/utils';
 import { resolveUploadUrl } from '../lib/apiClient';
+import { prepareUploadImage } from '../lib/imageCompress';
 import BottomNav from '../components/Layout/BottomNav';
 import BottomSheet from '../components/shared/BottomSheet';
 import ImageViewer from '../components/shared/ImageViewer';
@@ -49,6 +50,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
   const [proofFile, setProofFile] = useState<File | null>(null);
   const [proofPreviewUrl, setProofPreviewUrl] = useState<string | null>(null);
   const [proofNote, setProofNote] = useState<string>('');
+  const [isPreparingProof, setIsPreparingProof] = useState<boolean>(false);
   const [isSubmittingProof, setIsSubmittingProof] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -192,6 +194,23 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
     setProofNote('');
   };
 
+  const processSelectedProof = useCallback(async (rawFile: File, toastMsg?: string) => {
+    setIsPreparingProof(true);
+    try {
+      const prepared = await prepareUploadImage(rawFile, { maxDimension: 1600, quality: 0.84 });
+      setProofFile(prepared.file);
+      setProofPreviewUrl((prev) => {
+        if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+        return prepared.previewUrl;
+      });
+      if (toastMsg) showToast(toastMsg);
+    } catch (err: any) {
+      showToast(err?.message || '处理图片失败，请换一张图片重试');
+    } finally {
+      setIsPreparingProof(false);
+    }
+  }, [showToast]);
+
   // Handle clipboard paste for screenshots (Ctrl+V / Cmd+V)
   useEffect(() => {
     if (!cycleToConfirm) return;
@@ -205,12 +224,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
         if (item && item.type.indexOf('image') !== -1) {
           const file = item.getAsFile();
           if (file) {
-            setProofFile(file);
-            setProofPreviewUrl((prev) => {
-              if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-              return URL.createObjectURL(file);
-            });
-            showToast('已从剪贴板粘贴截图！');
+            void processSelectedProof(file, '已从剪贴板粘贴截图！');
             break;
           }
         }
@@ -219,18 +233,14 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
 
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [cycleToConfirm, showToast]);
+  }, [cycleToConfirm, processSelectedProof]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      setProofFile(file);
-      setProofPreviewUrl((prev) => {
-        if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-        return URL.createObjectURL(file);
-      });
-    }
     e.target.value = '';
+    if (file) {
+      void processSelectedProof(file);
+    }
   };
 
   // Confirm settlement with uploaded proof (or direct mutual-offset when net_amount === 0)
@@ -902,10 +912,12 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
 
             {/* Upload Area */}
             <input
+              id="settlement-proof-file-input"
               type="file"
               ref={fileInputRef}
               accept="image/*"
-              style={{ display: 'none' }}
+              disabled={isPreparingProof || isSubmittingProof}
+              className="sr-only-file-input"
               onChange={handleFileChange}
             />
 
@@ -936,51 +948,55 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                 >
                   🔍 点击弹出小窗口
                 </div>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    fileInputRef.current?.click();
-                  }}
+                <label
+                  htmlFor="settlement-proof-file-input"
+                  onClick={(e) => e.stopPropagation()}
                   style={{
                     position: 'absolute',
                     bottom: 10,
                     right: 10,
-                    background: 'rgba(0,0,0,0.65)',
+                    background: 'rgba(0,0,0,0.68)',
                     color: '#fff',
                     border: 'none',
                     borderRadius: 8,
-                    padding: '6px 12px',
+                    padding: '8px 12px',
                     fontSize: 12,
                     fontWeight: 600,
-                    cursor: 'pointer',
+                    cursor: isPreparingProof || isSubmittingProof ? 'not-allowed' : 'pointer',
+                    opacity: isPreparingProof || isSubmittingProof ? 0.65 : 1,
+                    pointerEvents: isPreparingProof || isSubmittingProof ? 'none' : 'auto',
                   }}
                 >
-                  更换图片
-                </button>
+                  {isPreparingProof ? '压缩中...' : '更换图片'}
+                </label>
               </div>
             ) : (
-              <div
-                onClick={() => fileInputRef.current?.click()}
+              <label
+                htmlFor="settlement-proof-file-input"
                 style={{
+                  display: 'block',
                   border: '2px dashed var(--sep)',
                   borderRadius: 14,
                   padding: '28px 16px',
                   textAlign: 'center',
                   background: 'var(--bg2)',
-                  cursor: 'pointer',
+                  cursor: isPreparingProof || isSubmittingProof ? 'not-allowed' : 'pointer',
+                  opacity: isPreparingProof || isSubmittingProof ? 0.7 : 1,
+                  pointerEvents: isPreparingProof || isSubmittingProof ? 'none' : 'auto',
                 }}
               >
-                <div style={{ fontSize: 32, marginBottom: 8 }}>📸</div>
+                <div style={{ fontSize: 32, marginBottom: 8 }}>{isPreparingProof ? '⏳' : '📸'}</div>
                 <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--label)' }}>
-                  {cycleToConfirm && Math.abs(cycleToConfirm.net_amount) < 0.01
+                  {isPreparingProof
+                    ? '正在压缩优化图片，请稍候...'
+                    : cycleToConfirm && Math.abs(cycleToConfirm.net_amount) < 0.01
                     ? '可选：点击附带对账截图，或直接下方确认互抵结清'
-                    : '点击选择付款截图，或直接按 Ctrl+V 粘贴'}
+                    : '点击选择付款截图 / 拍照，或按 Ctrl+V 粘贴'}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--label3)', marginTop: 4 }}>
-                  支持 Interac e-Transfer、微信、支付宝等转账凭证截图 (JPG/PNG/WebP，最大 10MB)
+                  支持 Interac e-Transfer、微信、支付宝等凭证，自动压缩适配手机高清原图
                 </div>
-              </div>
+              </label>
             )}
 
             {/* Optional Note */}
@@ -1011,7 +1027,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
 
             {/* Submit Button */}
             {(() => {
-              const canSubmit = Boolean(proofFile || (cycleToConfirm && Math.abs(cycleToConfirm.net_amount) < 0.01));
+              const canSubmit = !isPreparingProof && Boolean(proofFile || (cycleToConfirm && Math.abs(cycleToConfirm.net_amount) < 0.01));
               return (
                 <button
                   disabled={!canSubmit || isSubmittingProof}
@@ -1026,10 +1042,12 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
                     fontSize: 15,
                     fontWeight: 600,
                     cursor: canSubmit && !isSubmittingProof ? 'pointer' : 'not-allowed',
-                    opacity: isSubmittingProof ? 0.7 : 1,
+                    opacity: isSubmittingProof || isPreparingProof ? 0.7 : 1,
                   }}
                 >
-                  {isSubmittingProof
+                  {isPreparingProof
+                    ? '正在压缩优化图片...'
+                    : isSubmittingProof
                     ? '正在确认结清...'
                     : proofFile
                     ? '确认结清并保存凭证'

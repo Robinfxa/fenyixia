@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import { db } from '../db/index.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { rateLimit, getTrustedClientIp } from '../middleware/rateLimit.js';
-import { UPLOADS_DIR, detectImageExtension, safeDeleteUploadFile } from './upload.js';
+import { UPLOADS_DIR, BLOCKED_UPLOAD_EXTS, detectImageExtension, safeDeleteUploadFile } from './upload.js';
 import {
   checkBillParticipant,
   isSuperAdminSession,
@@ -140,9 +140,8 @@ paymentsRoute.post('/proofs/upload', proofUploadLimiter, async (c) => {
     return c.json({ error: '上传付款凭证图片大小不能超过 10MB' }, 400);
   }
 
-  const ALLOWED_PROOF_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
   const rawExt = path.extname(file.name).toLowerCase();
-  if (rawExt && !ALLOWED_PROOF_EXTS.has(rawExt)) {
+  if (rawExt && BLOCKED_UPLOAD_EXTS.has(rawExt)) {
     return c.json({ error: '不支持的文件类型，仅支持 JPG、PNG、WEBP、GIF 格式图片' }, 400);
   }
 

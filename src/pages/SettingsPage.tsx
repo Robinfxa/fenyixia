@@ -525,11 +525,13 @@ function EditProfileSheet({
         const file = e.target.files?.[0]
         if (!file) return
 
+        let previewToRevoke: string | null = null
         try {
             setUploading(true)
             setCompressInfo('正在优化压缩图片...')
             // Auto compress to 400x400
             const comp = await compressAvatar(file, 400, 0.85)
+            previewToRevoke = comp.previewUrl
             const infoText = `已压缩: ${formatBytes(comp.originalSize)} → ${formatBytes(comp.compressedSize)}`
             setCompressInfo(infoText)
 
@@ -541,6 +543,7 @@ function EditProfileSheet({
             showToast(err.message || '上传头像失败')
             setCompressInfo(null)
         } finally {
+            if (previewToRevoke?.startsWith('blob:')) URL.revokeObjectURL(previewToRevoke)
             setUploading(false)
             if (fileInputRef.current) fileInputRef.current.value = ''
         }
@@ -567,15 +570,16 @@ function EditProfileSheet({
                 {/* Avatar preview & change buttons */}
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
                     <div style={{ position: 'relative' }}>
-                        <div
-                            onClick={() => fileInputRef.current?.click()}
+                        <label
+                            htmlFor="avatar-upload-input"
                             style={{
                                 width: 90, height: 90, borderRadius: '50%',
                                 background: color,
                                 display: 'flex', alignItems: 'center', justifyContent: 'center',
                                 fontSize: 44, overflow: 'hidden',
                                 border: '3px solid var(--sep)',
-                                cursor: 'pointer',
+                                cursor: uploading ? 'not-allowed' : 'pointer',
+                                pointerEvents: uploading ? 'none' : 'auto',
                                 boxShadow: '0 4px 16px rgba(0,0,0,0.15)',
                             }}
                         >
@@ -584,45 +588,49 @@ function EditProfileSheet({
                             ) : (
                                 emoji
                             )}
-                        </div>
-                        <button
-                            type="button"
-                            onClick={() => fileInputRef.current?.click()}
+                        </label>
+                        <label
+                            htmlFor="avatar-upload-input"
+                            aria-label="更换头像"
                             style={{
                                 position: 'absolute', bottom: 0, right: 0,
-                                width: 30, height: 30, borderRadius: '50%',
+                                width: 32, height: 32, borderRadius: '50%',
                                 background: 'var(--blue)', color: '#fff',
                                 display: 'flex', alignItems: 'center', justifyContent: 'center',
                                 fontSize: 14, border: '2px solid var(--bg2)',
-                                cursor: 'pointer',
+                                cursor: uploading ? 'not-allowed' : 'pointer',
+                                pointerEvents: uploading ? 'none' : 'auto',
                             }}
                         >
                             📷
-                        </button>
+                        </label>
                     </div>
 
                     <input
+                        id="avatar-upload-input"
                         ref={fileInputRef}
                         type="file"
                         accept="image/*"
-                        style={{ display: 'none' }}
+                        disabled={uploading}
+                        className="sr-only-file-input"
                         onChange={handleFileChange}
                     />
 
                     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                        <button
-                            type="button"
-                            onClick={() => fileInputRef.current?.click()}
-                            disabled={uploading}
+                        <label
+                            htmlFor="avatar-upload-input"
                             style={{
-                                padding: '6px 14px', borderRadius: 20,
+                                padding: '8px 14px', borderRadius: 20,
                                 border: '1px solid var(--blue)', background: 'rgba(10, 132, 255, 0.1)',
                                 color: 'var(--blue)', fontSize: 13, fontWeight: 600,
-                                cursor: 'pointer', fontFamily: 'inherit',
+                                cursor: uploading ? 'not-allowed' : 'pointer',
+                                opacity: uploading ? 0.6 : 1,
+                                pointerEvents: uploading ? 'none' : 'auto',
+                                display: 'inline-flex', alignItems: 'center',
                             }}
                         >
                             {uploading ? '上传中...' : '📷 上传新头像'}
-                        </button>
+                        </label>
 
                         {avatarUrl && (
                             <button

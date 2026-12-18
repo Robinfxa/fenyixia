@@ -34,7 +34,9 @@ export default function ScanPage() {
 
   // Temporary state for the image currently being uploaded/cropped
   const [pendingOriginal, setPendingOriginal] = useState<HTMLImageElement | null>(null)
+  const [pendingFile, setPendingFile] = useState<File | null>(null)
   const [pendingSrc, setPendingSrc] = useState('')
+  const pendingSrcRef = useRef('')
   const imagesRef = useRef<ImageEntry[]>([])
   const savedNavigatedRef = useRef(false)
 
@@ -43,10 +45,17 @@ export default function ScanPage() {
   }, [images])
 
   useEffect(() => {
+    pendingSrcRef.current = pendingSrc
+  }, [pendingSrc])
+
+  useEffect(() => {
     return () => {
       imagesRef.current.forEach(entry => {
         if (entry.src.startsWith('blob:')) URL.revokeObjectURL(entry.src)
       })
+      if (pendingSrcRef.current.startsWith('blob:')) {
+        URL.revokeObjectURL(pendingSrcRef.current)
+      }
     }
   }, [])
 
@@ -92,45 +101,58 @@ export default function ScanPage() {
 
   // ── Image upload/crop handlers ──
 
-  const handleImageLoaded = useCallback((_file: File, img: HTMLImageElement, dataUrl: string) => {
-    setPendingOriginal(img)
-    setPendingSrc(dataUrl)
-
+  const handleImageLoaded = useCallback((file: File, img: HTMLImageElement, previewUrl: string) => {
     if (receiptType === 'physical') {
+      setPendingOriginal(img)
+      setPendingFile(file)
+      setPendingSrc(previewUrl)
       setStep('crop')
     } else {
-      // For digital: add directly to images array and go to preview
-      const blob = dataUrlToBlob(dataUrl)
-      setImages(prev => [...prev, { src: dataUrl, blob }])
+      // For digital: add normalized blob directly without Base64/atob duplication
+      setImages(prev => [...prev, { src: previewUrl, blob: file }])
       setStep('preview')
     }
   }, [receiptType])
 
   const handleCropped = useCallback((blob: Blob) => {
     const src = URL.createObjectURL(blob)
+    if (pendingSrc.startsWith('blob:')) {
+      URL.revokeObjectURL(pendingSrc)
+    }
     setPendingOriginal(null)
+    setPendingFile(null)
     setPendingSrc('')
     setImages(prev => [...prev, { src, blob }])
     setStep('preview')
-  }, [])
-
-  const handleSkipCrop = useCallback(() => {
-    // Use the original image data URL as-is
-    const blob = dataUrlToBlob(pendingSrc)
-    setPendingOriginal(null)
-    setPendingSrc('')
-    setImages(prev => [...prev, { src: pendingSrc, blob }])
-    setStep('preview')
   }, [pendingSrc])
 
-  const handleCancelCrop = useCallback(() => {
+  const handleSkipCrop = useCallback(() => {
+    if (!pendingFile || !pendingSrc) {
+      setStep(images.length > 0 ? 'preview' : 'upload')
+      return
+    }
+    const keptSrc = pendingSrc
+    const keptBlob = pendingFile
     setPendingOriginal(null)
+    setPendingFile(null)
+    setPendingSrc('')
+    setImages(prev => [...prev, { src: keptSrc, blob: keptBlob }])
+    setStep('preview')
+  }, [pendingFile, pendingSrc, images.length])
+
+  const handleCancelCrop = useCallback(() => {
+    if (pendingSrc.startsWith('blob:')) {
+      URL.revokeObjectURL(pendingSrc)
+    }
+    setPendingOriginal(null)
+    setPendingFile(null)
     setPendingSrc('')
     setStep(images.length > 0 ? 'preview' : 'upload')
-  }, [images.length])
+  }, [pendingSrc, images.length])
 
   const handleAddMore = useCallback(() => {
     setPendingOriginal(null)
+    setPendingFile(null)
     setPendingSrc('')
     setStep('upload')
   }, [])
@@ -160,10 +182,11 @@ export default function ScanPage() {
     try {
       const memberNames = selectedMembers.map(m => m.name || m.emoji || '?')
 
-      // Convert all image blobs to optimized base64 for fast and lightweight OCR
-      const imagePayloads = await Promise.all(
-        images.map(img => optimizeImageForOcr(img.blob))
-      )
+      // Process images serially so multi-page receipts never peak mobile RAM
+      const imagePayloads: { base64: string; mediaType: string }[] = []
+      for (const img of images) {
+        imagePayloads.push(await optimizeImageForOcr(img.blob))
+      }
 
       const { result } = await scanReceiptImages(imagePayloads, {
         receiptType,
@@ -430,6 +453,8 @@ async function optimizeImageForOcr(
 
       canvas.toBlob(
         (optBlob) => {
+          canvas.width = 0
+          canvas.height = 0
           if (!optBlob) {
             blobToBase64(blob).then(b64 => resolve({ base64: b64, mediaType: blob.type || 'image/jpeg' }))
             return
@@ -467,13 +492,4 @@ function blobToBase64(blob: Blob): Promise<string> {
     reader.onerror = reject
     reader.readAsDataURL(blob)
   })
-}
-
-function dataUrlToBlob(dataUrl: string): Blob {
-  const [header, data] = dataUrl.split(',')
-  const mime = header!.match(/:(.*?);/)?.[1] || 'image/jpeg'
-  const binary = atob(data!)
-  const arr = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) arr[i] = binary.charCodeAt(i)
-  return new Blob([arr], { type: mime })
 }

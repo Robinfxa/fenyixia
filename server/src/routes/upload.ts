@@ -32,7 +32,11 @@ async function ensureDirs() {
 }
 ensureDirs().catch(console.error);
 
-const ALLOWED_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+// Block obviously dangerous non-image extensions; actual safety is enforced by magic-byte detection below.
+export const BLOCKED_UPLOAD_EXTS = new Set([
+  '.svg', '.svgz', '.html', '.htm', '.xhtml',
+  '.js', '.mjs', '.cjs', '.php', '.sh', '.exe', '.bat',
+]);
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10MB
 
 export function detectImageExtension(buffer: Buffer): { ext: string; mime: string } | null {
@@ -100,7 +104,7 @@ async function handleFileUpload(c: any, subDir: 'receipts' | 'proofs' | 'avatars
     }
 
     const rawExt = path.extname(file.name).toLowerCase();
-    if (rawExt && !ALLOWED_EXTS.has(rawExt)) {
+    if (rawExt && BLOCKED_UPLOAD_EXTS.has(rawExt)) {
       return c.json({ error: '不支持的文件类型，仅支持 JPG、PNG、WEBP、GIF 格式图片' }, 400);
     }
 
