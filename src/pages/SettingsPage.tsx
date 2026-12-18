@@ -9,6 +9,7 @@ import { getApiToken, createApiToken, revokeApiToken, type ApiToken } from '../l
 import { adminGetRole, type AdminRoleResponse } from '../lib/api/admin'
 import { updateProfile, uploadAvatar } from '../lib/api/auth'
 import { compressAvatar, formatBytes } from '../lib/imageCompress'
+import { getImageAcceptAttr } from '../lib/mobileCompat'
 import { useToast } from '../contexts/ToastContext'
 import { copyToClipboard } from '../lib/utils'
 import BottomNav from '../components/Layout/BottomNav'
@@ -610,7 +611,7 @@ function EditProfileSheet({
                         id="avatar-upload-input"
                         ref={fileInputRef}
                         type="file"
-                        accept="image/*"
+                        accept={getImageAcceptAttr()}
                         disabled={uploading}
                         className="sr-only-file-input"
                         onChange={handleFileChange}

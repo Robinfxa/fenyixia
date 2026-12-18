@@ -9,6 +9,8 @@
  * - Accepts empty MIME types from Android/WeChat pickers and converts iOS HEIC -> JPEG
  */
 
+import { API_BASE, getAuthToken } from './apiClient';
+
 export interface CompressionResult {
   blob: Blob;
   file: File;
@@ -58,6 +60,125 @@ function isHeicLike(file: File | Blob): boolean {
   if (mime.includes('heic') || mime.includes('heif')) return true;
   if (file instanceof File && /\.(heic|heif)$/i.test(file.name || '')) return true;
   return false;
+}
+
+const HEIC_BRANDS = new Set([
+  'heic', 'heix', 'hevc', 'hevx',
+  'heim', 'heis', 'hevm', 'hevs',
+  'mif1', 'msf1',
+]);
+
+async function isHeicBuffer(blob: Blob): Promise<boolean> {
+  try {
+    const header = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+    if (header.length < 12) return false;
+    const boxType = String.fromCharCode(header[4]!, header[5]!, header[6]!, header[7]!);
+    if (boxType !== 'ftyp') return false;
+    const brand = String.fromCharCode(header[8]!, header[9]!, header[10]!, header[11]!).toLowerCase();
+    return HEIC_BRANDS.has(brand);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Server-side HEIC/HEIF -> JPEG fallback for Huawei/Xiaomi/Samsung/WeChat browsers
+ * that cannot natively decode HEIF images without risking 190MB+ mobile WASM OOM crashes.
+ */
+async function convertHeicViaServer(file: File | Blob): Promise<Blob> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const formData = new FormData();
+  const fileName = file instanceof File && file.name ? file.name : `photo_${Date.now()}.heic`;
+  formData.append('file', file, fileName);
+
+  const res = await fetch(`${API_BASE}/api/upload/convert-heic`, {
+    method: 'POST',
+    headers,
+    body: formData,
+  });
+
+  if (!res.ok) {
+    let message = 'HEIC/HEIF 照片转码失败，请改用截图或 JPG 格式重试';
+    try {
+      const errJson = await res.json();
+      if (errJson?.error) message = errJson.error;
+    } catch {}
+    throw new Error(message);
+  }
+
+  const jpegBlob = await res.blob();
+  if (!jpegBlob || jpegBlob.size === 0) {
+    throw new Error('HEIC/HEIF 转码返回为空，请重试');
+  }
+  return jpegBlob;
+}
+
+async function decodeImageSource(
+  file: File | Blob
+): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void }> {
+  const tryDecodeLocal = async (
+    blob: Blob
+  ): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void } | null> => {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await createImageBitmap(blob, { imageOrientation: 'from-image' } as ImageBitmapOptions);
+        return {
+          source: bitmap,
+          width: bitmap.width,
+          height: bitmap.height,
+          close: () => {
+            try { bitmap.close(); } catch {}
+          },
+        };
+      } catch {
+        try {
+          const bitmap = await createImageBitmap(blob);
+          return {
+            source: bitmap,
+            width: bitmap.width,
+            height: bitmap.height,
+            close: () => {
+              try { bitmap.close(); } catch {}
+            },
+          };
+        } catch {
+          // fall through to HTMLImageElement
+        }
+      }
+    }
+
+    try {
+      const img = await loadHtmlImageFromBlob(blob);
+      return {
+        source: img,
+        width: img.naturalWidth || img.width,
+        height: img.naturalHeight || img.height,
+        close: () => {},
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const local = await tryDecodeLocal(file);
+  if (local) return local;
+
+  // Local browser decoder failed -> check if it's an Apple/Huawei/Samsung/Xiaomi HEIC/HEIF photo
+  const detectedHeic = isHeicLike(file) || (await isHeicBuffer(file));
+  if (detectedHeic) {
+    const convertedJpeg = await convertHeicViaServer(file);
+    const decodedFallback = await tryDecodeLocal(convertedJpeg);
+    if (decodedFallback) return decodedFallback;
+  }
+
+  throw new Error(
+    detectedHeic
+      ? '当前照片为 HEIC/HEIF 格式且解码失败，建议在相册截屏后重试'
+      : '无法解码该图片，请确认文件未损坏或截图后重试'
+  );
 }
 
 function releaseCanvas(canvas: HTMLCanvasElement) {
@@ -134,51 +255,11 @@ export async function prepareUploadImage(
     throw new Error('请选择有效的图片文件 (JPG、PNG、WebP 等)');
   }
 
-  let source: CanvasImageSource | null = null;
-  let srcW = 0;
-  let srcH = 0;
-  let closeBitmap: (() => void) | null = null;
-
-  // Prefer createImageBitmap (off-main-thread decode + respects EXIF orientation)
-  if (typeof createImageBitmap === 'function') {
-    try {
-      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' } as ImageBitmapOptions);
-      source = bitmap;
-      srcW = bitmap.width;
-      srcH = bitmap.height;
-      closeBitmap = () => {
-        try {
-          bitmap.close();
-        } catch {
-          // ignore
-        }
-      };
-    } catch {
-      // Fallback to HTMLImageElement (some older WebViews reject options arg or specific formats)
-      try {
-        const bitmap = await createImageBitmap(file);
-        source = bitmap;
-        srcW = bitmap.width;
-        srcH = bitmap.height;
-        closeBitmap = () => {
-          try {
-            bitmap.close();
-          } catch {
-            // ignore
-          }
-        };
-      } catch {
-        source = null;
-      }
-    }
-  }
-
-  if (!source) {
-    const img = await loadHtmlImageFromBlob(file);
-    source = img;
-    srcW = img.naturalWidth || img.width;
-    srcH = img.naturalHeight || img.height;
-  }
+  const decoded = await decodeImageSource(file);
+  const source = decoded.source;
+  const srcW = decoded.width;
+  const srcH = decoded.height;
+  const closeBitmap = decoded.close;
 
   const canvas = document.createElement('canvas');
   try {
@@ -288,33 +369,11 @@ export async function compressAvatar(
     throw new Error('请选择有效的图片文件 (JPG、PNG、WebP 等)');
   }
 
-  let source: CanvasImageSource | null = null;
-  let sw = 0;
-  let sh = 0;
-  let closeBitmap: (() => void) | null = null;
-
-  if (typeof createImageBitmap === 'function') {
-    try {
-      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' } as ImageBitmapOptions);
-      source = bitmap;
-      sw = bitmap.width;
-      sh = bitmap.height;
-      closeBitmap = () => {
-        try {
-          bitmap.close();
-        } catch {}
-      };
-    } catch {
-      source = null;
-    }
-  }
-
-  if (!source) {
-    const img = await loadHtmlImageFromBlob(file);
-    source = img;
-    sw = img.naturalWidth || img.width;
-    sh = img.naturalHeight || img.height;
-  }
+  const decoded = await decodeImageSource(file);
+  const source = decoded.source;
+  const sw = decoded.width;
+  const sh = decoded.height;
+  const closeBitmap = decoded.close;
 
   const canvas = document.createElement('canvas');
   try {

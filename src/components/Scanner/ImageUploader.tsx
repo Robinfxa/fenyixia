@@ -5,6 +5,13 @@ import {
   prepareImageForCrop,
   prepareUploadImage,
 } from '../../lib/imageCompress'
+import {
+  getImageAcceptAttr,
+  getMobileEnv,
+  rankRearCameras,
+  shouldUseCaptureAttribute,
+  type RearCameraCandidate,
+} from '../../lib/mobileCompat'
 
 interface ImageUploaderProps {
   type: 'physical' | 'digital'
@@ -27,11 +34,17 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
   const [cameraRequesting, setCameraRequesting] = useState<boolean>(false)
   const [isVideoPlaying, setIsVideoPlaying] = useState<boolean>(false)
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment')
+  const [rearCameras, setRearCameras] = useState<RearCameraCandidate[]>([])
+  const [activeRearIndex, setActiveRearIndex] = useState<number>(0)
   const [torchOn, setTorchOn] = useState(false)
   const [torchSupported, setTorchSupported] = useState(false)
   const [capturing, setCapturing] = useState(false)
   const [processing, setProcessing] = useState(false)
   const [flash, setFlash] = useState(false)
+
+  const mobileEnv = getMobileEnv()
+  const acceptAttr = getImageAcceptAttr()
+  const allowNativeCapture = shouldUseCaptureAttribute()
 
   const stopCameraTracks = useCallback((s: MediaStream | null) => {
     if (!s) return
@@ -130,10 +143,11 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
     return () => window.removeEventListener('paste', onPaste)
   }, [handleFiles])
 
-  // 核心函数：申请/启动低功耗摄像头流（720p@24fps 优先，避免中低端机卡顿发烫）
+  // 核心函数：申请/启动低功耗摄像头流（720p@24fps 优先，适配苹果/三星/小米/华为多摄主摄优选与连续对焦）
   const startCamera = useCallback(async (
     fromUserGesture: boolean = false,
-    overrideFacingMode?: 'environment' | 'user'
+    overrideFacingMode?: 'environment' | 'user',
+    preferredDeviceId?: string
   ) => {
     const targetMode = overrideFacingMode || facingMode
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -147,6 +161,42 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
     const reqId = ++requestIdRef.current
     setCameraRequesting(true)
 
+    const buildVideoConstraints = (deviceId?: string): MediaTrackConstraints => {
+      const base: MediaTrackConstraints = {
+        width: { ideal: 1280, max: 1920 },
+        height: { ideal: 720, max: 1080 },
+        frameRate: { ideal: 24, max: 30 },
+      }
+      if (deviceId) {
+        base.deviceId = { exact: deviceId }
+      } else {
+        base.facingMode = { ideal: targetMode }
+      }
+      return base
+    }
+
+    const attachTrackLifecycleAndFocus = (liveStream: MediaStream) => {
+      const track = liveStream.getVideoTracks()[0]
+      if (!track) return
+      const caps = track.getCapabilities?.() as any
+      setTorchSupported(Boolean(caps && 'torch' in caps))
+
+      // Request continuous autofocus when supported (crucial for Samsung / Xiaomi / Huawei receipt text)
+      if (caps?.focusMode && Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+        track.applyConstraints({ advanced: [{ focusMode: 'continuous' } as any] }).catch(() => {})
+      }
+
+      // iOS WKWebView & HyperOS can silently kill backgrounded tracks -> reset cleanly instead of black freeze
+      track.onended = () => {
+        if (!mountedRef.current || streamRef.current !== liveStream) return
+        streamRef.current = null
+        if (videoRef.current) videoRef.current.srcObject = null
+        setStream(null)
+        setCameraActive(false)
+        setIsVideoPlaying(false)
+      }
+    }
+
     try {
       if (streamRef.current) {
         stopCameraTracks(streamRef.current)
@@ -158,12 +208,7 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
       // 第 1 阶梯：720p~1080p 自适应 + 24fps 上限，大幅降低移动端解码与合成卡顿
       try {
         newStream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: targetMode },
-            width: { ideal: 1280, max: 1920 },
-            height: { ideal: 720, max: 1080 },
-            frameRate: { ideal: 24, max: 30 },
-          },
+          video: buildVideoConstraints(preferredDeviceId),
           audio: false,
         })
       } catch {
@@ -193,6 +238,67 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
         return
       }
 
+      // Enumerate rear cameras once permission is active; on Samsung/Xiaomi multi-lens phones,
+      // avoid accidental ultra-wide/macro/telephoto selection and expose a lens switcher when >1 exist.
+      if (targetMode === 'environment' && navigator.mediaDevices?.enumerateDevices) {
+        try {
+          const allDevices = await navigator.mediaDevices.enumerateDevices()
+          if (!mountedRef.current || reqId !== requestIdRef.current) {
+            stopCameraTracks(newStream)
+            return
+          }
+          const ranked = rankRearCameras(allDevices)
+          setRearCameras(ranked)
+
+          const currentTrack = newStream.getVideoTracks()[0]
+          const currentLabel = (currentTrack?.label || '').toLowerCase()
+          const currentDeviceId = currentTrack?.getSettings?.().deviceId
+          const matchedIdx = ranked.findIndex(r => r.deviceId === currentDeviceId)
+          if (matchedIdx >= 0) {
+            setActiveRearIndex(matchedIdx)
+          }
+
+          const isBadAutoLens =
+            /ultra|ultrawide|0\.5x|0\.6x|macro|微距|tele|zoom|长焦|depth|tof/i.test(currentLabel)
+          const bestLens = ranked[0]
+          if (
+            !preferredDeviceId &&
+            bestLens &&
+            bestLens.score > 0 &&
+            bestLens.deviceId !== currentDeviceId &&
+            isBadAutoLens &&
+            (mobileEnv.isSamsung || mobileEnv.isXiaomi)
+          ) {
+            try {
+              stopCameraTracks(newStream)
+              const mainStream = await navigator.mediaDevices.getUserMedia({
+                video: buildVideoConstraints(bestLens.deviceId),
+                audio: false,
+              })
+              if (!mountedRef.current || reqId !== requestIdRef.current) {
+                stopCameraTracks(mainStream)
+                return
+              }
+              newStream = mainStream
+              setActiveRearIndex(0)
+            } catch {
+              // Fallback: re-acquire default environment stream if exact deviceId failed on OEM ROM
+              newStream = await navigator.mediaDevices.getUserMedia({
+                video: buildVideoConstraints(),
+                audio: false,
+              })
+            }
+          }
+        } catch {
+          // ignore enumerateDevices restrictions on privacy-hardened browsers
+        }
+      }
+
+      if (!mountedRef.current || reqId !== requestIdRef.current) {
+        stopCameraTracks(newStream)
+        return
+      }
+
       streamRef.current = newStream
 
       const video = videoRef.current
@@ -203,10 +309,7 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
 
       setStream(newStream)
       setCameraActive(true)
-
-      const track = newStream.getVideoTracks()[0]
-      const caps = track?.getCapabilities?.() as any
-      setTorchSupported(Boolean(caps && 'torch' in caps))
+      attachTrackLifecycleAndFocus(newStream)
     } catch {
       if (mountedRef.current && reqId === requestIdRef.current) {
         setCameraActive(false)
@@ -219,7 +322,7 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
         setCameraRequesting(false)
       }
     }
-  }, [facingMode, showToast, stopCameraTracks])
+  }, [facingMode, mobileEnv.isSamsung, mobileEnv.isXiaomi, showToast, stopCameraTracks])
 
   // 保证 stream 变动时 video 元素绑定并播放
   useEffect(() => {
@@ -239,15 +342,27 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
     }
   }, [stream])
 
-  // 页面切到后台或拉起原生相机/相册时立即释放摄像头硬件锁，避免卡顿或返回黑屏
+  // 页面切到后台、页面恢复或拉起原生相机/相册时清理摄像头硬件锁，避免 iOS/小米返回后永久黑屏
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.hidden && streamRef.current) {
         releaseActiveCamera()
+      } else if (!document.hidden && streamRef.current) {
+        const track = streamRef.current.getVideoTracks()[0]
+        if (!track || track.readyState === 'ended') {
+          releaseActiveCamera()
+        }
       }
     }
+    const onPageHide = () => {
+      if (streamRef.current) releaseActiveCamera()
+    }
     document.addEventListener('visibilitychange', onVisibilityChange)
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('pagehide', onPageHide)
+    }
   }, [releaseActiveCamera])
 
   // 页面挂载时：实体小票尝试开启低功耗取景；数字订单不抢占摄像头；卸载彻底释放硬件
@@ -286,6 +401,18 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
     const nextMode = facingMode === 'environment' ? 'user' : 'environment'
     setFacingMode(nextMode)
     startCamera(true, nextMode).catch(() => {})
+  }
+
+  const handleCycleRearLens = () => {
+    if (rearCameras.length <= 1) return
+    const nextIdx = (activeRearIndex + 1) % rearCameras.length
+    const nextLens = rearCameras[nextIdx]
+    if (!nextLens) return
+    setActiveRearIndex(nextIdx)
+    setFacingMode('environment')
+    releaseActiveCamera()
+    startCamera(true, 'environment', nextLens.deviceId).catch(() => {})
+    showToast(`已切换后置镜头 (${nextIdx + 1}/${rearCameras.length})`)
   }
 
   // 点击快门/拍照主动作（单次 toBlob 异步导出 + 释放 Canvas，消除同步 toDataURL 主线程卡顿）
@@ -387,13 +514,13 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
         void handleFiles(Array.from(e.dataTransfer.files))
       }}
     >
-      {/* 原生系统相机输入：使用视觉隐藏 + <label htmlFor> 原生直触，100% 保留手势激活态不被移动端拦截 */}
+      {/* 原生系统相机输入：iOS 自动 HEIC→JPEG；小米浏览器/MIUI WebView 省略强制 capture 防死锁 */}
       <input
         id={NATIVE_CAMERA_INPUT_ID}
         className="sr-only-file-input"
         type="file"
-        accept="image/*"
-        capture="environment"
+        accept={acceptAttr}
+        {...(allowNativeCapture ? { capture: 'environment' as const } : {})}
         onChange={e => {
           const files = Array.from(e.target.files || [])
           e.target.value = ''
@@ -401,12 +528,12 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
         }}
       />
 
-      {/* 原生相册输入：干净 accept="image/*" 且支持多选，不带 capture，兼容 iOS/Android/微信 */}
+      {/* 原生相册输入：iOS 触发自动 HEIC 转码，Android 保持 image/* 避免三星/小米/华为相册灰显 */}
       <input
         id={ALBUM_INPUT_ID}
         className="sr-only-file-input"
         type="file"
-        accept="image/*"
+        accept={acceptAttr}
         multiple
         onChange={e => {
           const files = Array.from(e.target.files || [])
@@ -443,17 +570,16 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
 
         <video
           ref={videoRef}
+          className="scanner-video-feed"
           autoPlay
           playsInline
           muted
+          disablePictureInPicture
           onLoadedMetadata={() => {
             videoRef.current?.play().then(() => setIsVideoPlaying(true)).catch(() => {})
           }}
           onPlaying={() => setIsVideoPlaying(true)}
           style={{
-            width: '100%',
-            height: '100%',
-            objectFit: 'cover',
             display: cameraActive ? 'block' : 'none',
           }}
         />
@@ -461,6 +587,17 @@ export default function ImageUploader({ type, onImageLoaded, onMultiLoaded }: Im
         {cameraActive && (
           <>
             <div className="scanner-top-tools">
+              {facingMode === 'environment' && rearCameras.length > 1 && (
+                <button
+                  type="button"
+                  className="scanner-tool-btn"
+                  onClick={handleCycleRearLens}
+                  title="切换后置镜头（遇到广角/微距模糊时可切主摄）"
+                  style={{ width: 'auto', borderRadius: 22, padding: '0 12px', fontSize: 12, fontWeight: 600 }}
+                >
+                  镜头 {activeRearIndex + 1}/{rearCameras.length}
+                </button>
+              )}
               {torchSupported && (
                 <button
                   type="button"

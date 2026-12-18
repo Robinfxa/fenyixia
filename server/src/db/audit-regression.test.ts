@@ -398,7 +398,26 @@ async function runAuditRegressionSuite() {
     });
     assert.equal(svgUploadRes.status, 400);
 
-    console.log('✓ 7. Proof upload, /uploads/proofs/* auth gate, mobile MIME/ext compat & proof withdrawal verified');
+    // /api/upload/convert-heic handles valid image passthrough & rejects corrupted/non-image payloads
+    const convertPassForm = new FormData();
+    convertPassForm.append('file', new File([pngBytes], 'phone.png', { type: '' }));
+    const convertPassRes = await app.request('http://localhost/api/upload/convert-heic', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bobToken}` },
+      body: convertPassForm,
+    });
+    assert.equal(convertPassRes.status, 200);
+    assert.equal(convertPassRes.headers.get('content-type'), 'image/png');
+
+    const fakeHeicForm = new FormData();
+    fakeHeicForm.append('file', new File([Buffer.from('not-a-real-heic-file')], 'broken.heic', { type: 'image/heic' }));
+    const fakeHeicRes = await reqJson('POST', '/api/upload/convert-heic', {
+      token: bobToken,
+      body: fakeHeicForm,
+    });
+    assert.equal(fakeHeicRes.status, 400);
+
+    console.log('✓ 7. Proof upload, /uploads/proofs/* auth gate, mobile MIME/ext/HEIC compat & proof withdrawal verified');
 
     // ------------------------------------------------------------------
     // 8. Weekly Settlement: Skip Non-Respawn, Group Non-Friend Pair, 0.00 Mutual Offset & No Proof Pollution

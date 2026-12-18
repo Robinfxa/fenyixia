@@ -3,6 +3,7 @@ import type { Bill, PaymentProof, Member, BillDispute } from '../../lib/types'
 import { fmtMoney, fmtISODate, copyToClipboard, getMemberBillShare, roundCents } from '../../lib/utils'
 import { resolveUploadUrl } from '../../lib/apiClient'
 import { prepareUploadImage } from '../../lib/imageCompress'
+import { getImageAcceptAttr } from '../../lib/mobileCompat'
 import { toggleSettled, deleteBill } from '../../lib/api/bills'
 import { getPaymentProofs, uploadPaymentProof, deletePaymentProof, toggleManualPayment, getManualPayments } from '../../lib/api/payments'
 import { fetchDispute, resolveDispute, updateDispute } from '../../lib/api/disputes'
@@ -737,7 +738,7 @@ export default function SplitDetail({ bill, currentUserId, onClose, onRefresh }:
                     id={`proof-upload-${bill.id}`}
                     ref={fileInputRef}
                     type="file"
-                    accept="image/*"
+                    accept={getImageAcceptAttr()}
                     className="sr-only-file-input"
                     disabled={uploading || busyAction}
                     onChange={handleUploadProof}

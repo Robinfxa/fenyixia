@@ -16,6 +16,7 @@ import { useToast } from '../contexts/ToastContext';
 import { fmtMoney, fmtISODate } from '../lib/utils';
 import { resolveUploadUrl } from '../lib/apiClient';
 import { prepareUploadImage } from '../lib/imageCompress';
+import { getImageAcceptAttr } from '../lib/mobileCompat';
 import BottomNav from '../components/Layout/BottomNav';
 import BottomSheet from '../components/shared/BottomSheet';
 import ImageViewer from '../components/shared/ImageViewer';
@@ -915,7 +916,7 @@ export default function SettlementsPage({ onAddClick }: { onAddClick?: () => voi
               id="settlement-proof-file-input"
               type="file"
               ref={fileInputRef}
-              accept="image/*"
+              accept={getImageAcceptAttr()}
               disabled={isPreparingProof || isSubmittingProof}
               className="sr-only-file-input"
               onChange={handleFileChange}

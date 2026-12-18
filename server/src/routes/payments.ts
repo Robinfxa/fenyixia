@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import { db } from '../db/index.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { rateLimit, getTrustedClientIp } from '../middleware/rateLimit.js';
-import { UPLOADS_DIR, BLOCKED_UPLOAD_EXTS, detectImageExtension, safeDeleteUploadFile } from './upload.js';
+import { UPLOADS_DIR, BLOCKED_UPLOAD_EXTS, normalizeUploadedImageBuffer, safeDeleteUploadFile } from './upload.js';
 import {
   checkBillParticipant,
   isSuperAdminSession,
@@ -151,17 +151,17 @@ paymentsRoute.post('/proofs/upload', proofUploadLimiter, async (c) => {
     return c.json({ error: '上传付款凭证图片大小不能超过 10MB' }, 400);
   }
 
-  const detected = detectImageExtension(buffer);
-  if (!detected) {
+  const normalized = await normalizeUploadedImageBuffer(buffer);
+  if (!normalized) {
     return c.json({ error: '无效的图片文件：文件内容与图片格式不匹配' }, 400);
   }
 
   // High-entropy unpredictable filename (no billId/userId leakage)
-  const filename = `${Date.now()}-${crypto.randomBytes(12).toString('hex')}${detected.ext}`;
+  const filename = `${Date.now()}-${crypto.randomBytes(12).toString('hex')}${normalized.ext}`;
 
   const proofsDir = path.join(UPLOADS_DIR, 'proofs');
   await fs.mkdir(proofsDir, { recursive: true });
-  await fs.writeFile(path.join(proofsDir, filename), buffer);
+  await fs.writeFile(path.join(proofsDir, filename), normalized.buffer);
 
   const imageUrl = `/uploads/proofs/${filename}`;
   const proofId = crypto.randomUUID();

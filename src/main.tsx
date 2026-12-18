@@ -4,7 +4,11 @@ import { BrowserRouter } from 'react-router-dom'
 import { AuthProvider } from './hooks/useAuth'
 import { DebugProvider } from './contexts/DebugContext'
 import App from './App'
+import { initMobileViewportSync } from './lib/mobileCompat'
 import './styles/global.css'
+
+// Sync CSS --app-height with visualViewport (bridges iOS Safari keyboard & Android dynamic bars)
+initMobileViewportSync()
 
 // Ensure Secure Context for Camera & Media API in production
 if (
